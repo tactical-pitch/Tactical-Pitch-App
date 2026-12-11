@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Privacy Policy | Tactical Pitch</title>
+  <style>
+    :root {
+      --navy-950: #061224;
+      --navy-900: #0b1c36;
+      --navy-800: #12294d;
+      --sky-400: #38bdf8;
+      --sky-200: #bae6fd;
+      --white: #ffffff;
+      --border: #203c68;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: linear-gradient(180deg, var(--navy-950), var(--navy-900));
+      color: var(--white);
+      line-height: 1.65;
+    }
+    .wrap { max-width: 820px; margin: 0 auto; padding: 36px 20px 64px; }
+    .card {
+      background: var(--navy-800);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 28px;
+      margin-bottom: 18px;
+    }
+    h1 { color: var(--sky-400); margin-top: 0; }
+    h2 { color: var(--sky-200); margin-top: 22px; font-size: 1.15rem; }
+    p, li { color: #e2e8f0; }
+    a { color: var(--sky-400); }
+    .topbar { margin-bottom: 16px; font-size: 0.9rem; }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <div class="topbar">
+      <a href="index.html">&larr; Legal Center</a> &bull;
+      <a href="data-deletion.html">Account Deletion</a> &bull;
+      <a href="terms-of-use.html">Terms of Use</a>
+    </div>
+
+    <article class="card">
+      <h1>Privacy Policy for Tactical Pitch</h1>
+      <p><strong>Effective Date:</strong> December 11, 2026<br />
+      <strong>App Package:</strong> com.aistudio.rugbytactics.kxmzqr<br />
+      <strong>Developer Contact:</strong> <a href="mailto:nepgen.jaco@gmail.com">nepgen.jaco@gmail.com</a></p>
+
+      <p>This Privacy Policy explains how Tactical Pitch (&ldquo;the App&rdquo;, &ldquo;we&rdquo;, &ldquo;us&rdquo;) collects, uses, stores, protects, and deletes information when coaches, schools, teams, and players use the Tactical Pitch Android application.</p>
+
+      <h2>1. Information We Collect</h2>
+      <ul>
+        <li><strong>Google Account Authentication Info:</strong> When you sign in using Google Sign-In (Firebase Authentication), we receive your Google unique User ID (UID), display name, and email address. This is strictly used to authenticate your session, protect private rooms, and let coaches manage their rooms.</li>
+        <li><strong>Optional Squad Display Name &amp; Gameplay State:</strong> When joining a room using a Room PIN, you may optionally enter a short display name (up to 14 characters). We store room setup data (Room PIN, claimed jersey position, normalized pitch coordinates, ball position, tactical arrows, and active formation) in Google Cloud Firestore so your squad stays synchronized in real time.</li>
+        <li><strong>Live Squad Microphone Audio (Optional):</strong> Only if you grant the Android <code>RECORD_AUDIO</code> permission and explicitly tap <strong>Mic: ON</strong>, the App captures short 240 ms voice audio segments while you speak. Audio packets are transmitted strictly to authenticated members inside your active Room PIN and are cleared when you mute your mic or leave the room. We do <strong>not</strong> permanently record, archive, sell, or train AI models on voice audio.</li>
+        <li><strong>External Display / Smart TV Casting:</strong> Casting uses standard Android display/presentation APIs locally on your device. No separate personal data is collected for casting.</li>
+      </ul>
+
+      <h2>2. How We Use Information</h2>
+      <ul>
+        <li>Authenticate users securely via Google Sign-In and enforce per-room access rules.</li>
+        <li>Synchronize player movements, ball passes, formations, and coach arrows across devices in a private PIN room.</li>
+        <li>Deliver real-time squad voice audio to active room participants when Mic and Sound are turned on.</li>
+        <li>Prevent unauthorized users from joining private team or school sessions.</li>
+      </ul>
+
+      <h2>3. Data Sharing &amp; Third-Party Services</h2>
+      <p>We <strong>do not sell</strong>, rent, or trade your personal information, and the App contains <strong>no third-party advertising SDKs</strong> or cross-app tracking. Data is processed only using:</p>
+      <ul>
+        <li><strong>Google Firebase Authentication &amp; Google Cloud Firestore:</strong> Provides secure sign-in, encrypted transport (HTTPS/TLS), and real-time room synchronization.</li>
+        <li><strong>Other Members in Your Private Room PIN:</strong> Participants who enter the same private Room PIN can see your chosen display name, jersey number, pitch movement, and hear live mic audio when you turn your mic on.</li>
+      </ul>
+
+      <h2>4. Data Security &amp; Encryption</h2>
+      <p>All communication between Tactical Pitch and Google Cloud / Firebase servers is encrypted in transit using HTTPS/TLS. Server-side Firestore security rules restrict room reads and writes strictly to signed-in members of that Room PIN and restrict coaching actions to verified room coaches.</p>
+
+      <h2>5. Schools, Coaches &amp; Children&rsquo;s Privacy</h2>
+      <p>Tactical Pitch is built for school coaches, clubs, and sports squads. We do not knowingly serve ads or build behavioral profiles on children. Where the App is used by athletes below the age of digital consent under applicable law (including COPPA, GDPR, UK GDPR, or South Africa POPIA), the coach, school, or parent/legal guardian must authorize and supervise the minor&rsquo;s use of their Google account inside private team rooms. Parents or guardians may contact <a href="mailto:nepgen.jaco@gmail.com">nepgen.jaco@gmail.com</a> at any time to review or delete a child&rsquo;s account data.</p>
+
+      <h2>6. Data Retention &amp; Account Deletion</h2>
+      <ul>
+        <li><strong>In-Room Session Data:</strong> Claimed jerseys and live voice audio documents are automatically cleared when you mute or leave a room.</li>
+        <li><strong>Account Deletion:</strong> You can permanently delete your Tactical Pitch authentication account and associated user records at any time directly inside the App (<strong>Lobby &rarr; Delete Account &amp; Data</strong>) or via our <a href="data-deletion.html">Account &amp; Data Deletion page</a>.</li>
+      </ul>
+
+      <h2>7. Your Privacy Rights</h2>
+      <p>Depending on your region (including EEA/UK GDPR, California CCPA/CPRA, and South Africa POPIA), you have the right to request access to, correction of, or deletion of your personal data, and to revoke Android microphone permission at any time in your device settings. To exercise any right, email <a href="mailto:nepgen.jaco@gmail.com">nepgen.jaco@gmail.com</a>.</p>
+
+      <h2>8. Changes to This Policy</h2>
+      <p>We may update this Privacy Policy as the App evolves. Updates will be posted on this page with a revised Effective Date.</p>
+    </article>
+  </main>
+</body>
+</html>

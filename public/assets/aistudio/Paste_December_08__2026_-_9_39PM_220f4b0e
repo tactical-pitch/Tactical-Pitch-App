@@ -1,0 +1,1254 @@
+17 Bugs Found & Fixed
+ * Jersey hijacking & default #10 collision: Every player previously defaulted to H10, silently overwriting each other and clearing ownership when another player disconnected. Fixed with server-side socket ownership tracking (room.owners), auto-assignment to the first free jersey, live "Taken" labels in the dropdown, and Coach takeover support.
+ * Coaches blocking a player jersey: Coaches previously auto-claimed H10 on join. Coaches now join as Observer (NONE) and can drag-and-drop the ball or any player directly on the pitch (or optionally claim a jersey).
+ * Ghost players & stuck movement: Mobile sleep, app switching (WhatsApp/Discord), or dropped Wi-Fi left players running off the pitch forever. Fixed with a 20-second WebSocket ping/pong heartbeat, a 450ms server-side input watchdog timeout, and window.blur / visibilitychange joystick resets.
+ * Replay mode dead-ends & stale velocities: Entering Replay with an empty buffer broke the UI, exiting Replay was unclear, scrubbing out-of-bounds crashed frame lookup, and velocities weren't zeroed on pause/replay/reset. Fixed with clamped frames, clean Replay toggle + synchronized Play/Pause Replay across all phones, and automatic velocity zeroing.
+ * Accidental ball teleporting: Coaches previously teleported the ball on any stray tap. Fixed so tapping only moves the ball when Ball Tap mode is toggled on, while Coaches can smoothly drag-and-drop the ball or any player icon.
+ * Blurry mobile canvas & portrait distortion: Canvas previously ignored devicePixelRatio and stretched the pitch in portrait view. Fixed with DPR scaling, an aspect-ratio-preserving pitch viewport (pitchRect), and a non-blocking rotate-to-landscape hint.
+ * Mobile Safari 100vh cutoff: Switched to 100dvh with safe-area insets so iPhone/Android browser bars and notches never clip the joystick or HUD.
+ * Screen Wake Lock dropping after app switch: Wake Lock now automatically re-acquires whenever a player returns to the browser tab.
+ * Duplicate WebSockets & missing reconnect: Rapid clicks on Join no longer open duplicate sockets; dropped connections now auto-reconnect with backoff and attempt to reclaim the player's previous jersey.
+ * Room wipe on brief disconnect: Added a 5-minute grace period before deleting an empty room so a coach's brief signal drop doesn't erase replays.
+ * Missing LINEOUT formation & recording leak on reset: Added realistic KICKOFF, SCRUM, and LINEOUT formations and ensured resetting a formation cleanly stops active recording.
+ * Slow-network queue buildup & NaN coordinate poisoning: Added WebSocket backpressure protection (bufferedAmount), strict Number.isFinite() validation, maxPayload limits, and a /health endpoint for cloud hosts.
+ * 120Hz frame-rate lerp bug: Replaced fixed 0.35 interpolation with delta-time exponential smoothing plus instant snap on formation resets/replay jumps.
+ * PWA support: Added manifest.json so players can tap "Add to Home Screen" for a full-screen app experience.
+Copy & Paste This Entire Block Into Claude AI
+SYSTEM SPECIFICATION & HARDENED FULL-STACK CODEBASE: REMOTE RUGBY TACTICAL WALKTHROUGH APP ("OUTFOX-STYLE")
+
+ROLE & OBJECTIVE:
+You are an expert full-stack real-time multiplayer engineer. Below is a complete, audited, bug-fixed Node.js + WebSocket + HTML5 Canvas web application for remote rugby tactical coaching ("Outfox-style").
+
+WHAT THE APP DOES:
+- A coach and up to 30 players (15 Green/Home, 15 Red/Away) join a shared PIN-protected room from their smartphones at home over the internet (while talking on a separate WhatsApp/Discord/Zoom voice call).
+- Players see the full 2D regulation rugby pitch on their phone screens, automatically claim an open jersey (or switch jerseys via dropdown), and move in real time using a floating semi-transparent thumbstick.
+- Coaches unlock master controls with a passcode (`COACH_PASSCODE`), join in Observer mode (without blocking a player jersey), and can drag-and-drop any player or the ball directly on the pitch, switch formations (Kickoff, Scrum, Lineout), pause/resume, record up to 3 minutes of movement, and play/pause/scrub synchronized instant replays for everyone in the room.
+- Includes PWA manifest support so players can add it to their phone Home Screen for a full-screen app experience.
+
+YOUR INSTRUCTIONS:
+1. If you are running in Claude Code (local environment), create the folder `rugby-tactical-remote` with all 6 files exactly as written below, run `npm install`, run `npm start`, and verify `GET /health` responds `{ "ok": true }`.
+2. If you are running in Claude Chat, confirm the files are ready, and guide me step-by-step on deploying this repository to Render.com or Railway.app (or generate any custom tweaks I request next).
+
+---
+
+### PROJECT DIRECTORY STRUCTURE
+```text
+rugby-tactical-remote/
+├── package.json
+├── server.js
+└── public/
+    ├── manifest.json
+    ├── index.html
+    ├── style.css
+    └── app.js
+```
+
+---
+
+### FILE 1: `package.json`
+```json
+{
+  "name": "rugby-tactical-remote",
+  "version": "1.0.0",
+  "description": "Real-time remote multiplayer rugby tactical walkthrough board",
+  "main": "server.js",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.21.0",
+    "ws": "^8.18.0"
+  }
+}
+```
+
+---
+
+### FILE 2: `server.js`
+```javascript
+const express = require('express');
+const http = require('http');
+const WebSocket = require('ws');
+const path = require('path');
+
+const app = express();
+app.use(express.static(path.join(__dirname, 'public')));
+
+app.get('/health', (_req, res) => {
+  res.json({ ok: true, rooms: rooms.size });
+});
+
+const server = http.createServer(app);
+const wss = new WebSocket.Server({ server, maxPayload: 4096 });
+
+const PORT = process.env.PORT || 3000;
+const COACH_PASSCODE = process.env.COACH_PASSCODE || 'BOKKE2027';
+const TICK_RATE = 30;
+const DT = 1 / TICK_RATE;
+const MAX_SPEED = 0.13;
+const MAX_ROOMS = 50;
+const MAX_REPLAY_FRAMES = 5400; // 3 minutes at 30Hz
+const INPUT_TIMEOUT_MS = 450;
+const EMPTY_ROOM_TTL_MS = 5 * 60 * 1000;
+
+const rooms = new Map();
+
+function clamp(val, min, max, fallback) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function sanitizePin(raw) {
+  return String(raw || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+}
+
+function sanitizeName(raw) {
+  return String(raw || '').trim().replace(/[<>]/g, '').slice(0, 14);
+}
+
+function createFormation(type = 'KICKOFF') {
+  const homePos = {};
+  const awayPos = {};
+  let ball = { x: 0.5, y: 0.5 };
+
+  if (type === 'SCRUM') {
+    // Center scrum at halfway
+    const hScrum = {
+      1: [0.48, 0.45], 2: [0.48, 0.50], 3: [0.48, 0.55],
+      4: [0.455, 0.475], 5: [0.455, 0.525],
+      6: [0.455, 0.42], 7: [0.455, 0.58], 8: [0.43, 0.50],
+      9: [0.42, 0.56], 10: [0.37, 0.63], 11: [0.32, 0.16],
+      12: [0.34, 0.71], 13: [0.31, 0.79], 14: [0.28, 0.88], 15: [0.20, 0.50]
+    };
+    for (let i = 1; i <= 15; i++) {
+      const [hx, hy] = hScrum[i];
+      homePos[i] = [hx, hy];
+      awayPos[i] = [Number((1 - hx).toFixed(4)), Number((1 - hy).toFixed(4))];
+    }
+    ball = { x: 0.5, y: 0.5 };
+  } else if (type === 'LINEOUT') {
+    // Top touchline throw-in at halfway
+    const hLineout = {
+      2: [0.50, 0.06],
+      1: [0.48, 0.15], 3: [0.48, 0.19], 4: [0.48, 0.23],
+      5: [0.48, 0.27], 6: [0.48, 0.31], 7: [0.48, 0.35], 8: [0.48, 0.39],
+      9: [0.44, 0.27], 10: [0.38, 0.48], 12: [0.35, 0.59],
+      13: [0.32, 0.70], 14: [0.29, 0.84], 11: [0.27, 0.18], 15: [0.20, 0.52]
+    };
+    const aLineout = {
+      2: [0.53, 0.12],
+      1: [0.52, 0.15], 3: [0.52, 0.19], 4: [0.52, 0.23],
+      5: [0.52, 0.27], 6: [0.52, 0.31], 7: [0.52, 0.35], 8: [0.52, 0.39],
+      9: [0.56, 0.27], 10: [0.62, 0.48], 12: [0.65, 0.59],
+      13: [0.68, 0.70], 14: [0.73, 0.18], 11: [0.71, 0.84], 15: [0.80, 0.52]
+    };
+    for (let i = 1; i <= 15; i++) {
+      homePos[i] = hLineout[i];
+      awayPos[i] = aLineout[i];
+    }
+    ball = { x: 0.5, y: 0.08 };
+  } else {
+    // Default KICKOFF / Open Play spread
+    const hKickoff = {
+      1: [0.44, 0.14], 2: [0.44, 0.24], 3: [0.44, 0.34], 4: [0.44, 0.44],
+      5: [0.44, 0.56], 6: [0.44, 0.66], 7: [0.44, 0.76], 8: [0.44, 0.86],
+      9: [0.38, 0.50], 10: [0.33, 0.42], 11: [0.26, 0.14],
+      12: [0.30, 0.56], 13: [0.28, 0.68], 14: [0.26, 0.86], 15: [0.18, 0.50]
+    };
+    for (let i = 1; i <= 15; i++) {
+      const [hx, hy] = hKickoff[i];
+      homePos[i] = [hx, hy];
+      awayPos[i] = [Number((1 - hx).toFixed(4)), Number((1 - hy).toFixed(4))];
+    }
+    ball = { x: 0.5, y: 0.5 };
+  }
+
+  const players = {};
+  for (let i = 1; i <= 15; i++) {
+    players[`H${i}`] = {
+      id: `H${i}`,
+      team: 'home',
+      number: i,
+      x: homePos[i][0],
+      y: homePos[i][1],
+      vx: 0,
+      vy: 0,
+      lastInputAt: 0,
+      connected: false,
+      playerName: ''
+    };
+    players[`A${i}`] = {
+      id: `A${i}`,
+      team: 'away',
+      number: i,
+      x: awayPos[i][0],
+      y: awayPos[i][1],
+      vx: 0,
+      vy: 0,
+      lastInputAt: 0,
+      connected: false,
+      playerName: ''
+    };
+  }
+
+  return { players, ball };
+}
+
+function getOrCreateRoom(pin) {
+  if (rooms.has(pin)) {
+    const existing = rooms.get(pin);
+    existing.emptySince = null;
+    return existing;
+  }
+  if (rooms.size >= MAX_ROOMS) return null;
+
+  const initial = createFormation('KICKOFF');
+  const room = {
+    pin,
+    players: initial.players,
+    ball: initial.ball,
+    mode: 'LIVE', // 'LIVE' | 'PAUSED' | 'REPLAY'
+    recording: false,
+    replayBuffer: [],
+    replayIndex: 0,
+    replayPlaying: false,
+    clients: new Set(),
+    owners: new Map(), // playerId -> ws
+    emptySince: null
+  };
+  rooms.set(pin, room);
+  return room;
+}
+
+function zeroAllVelocities(room) {
+  for (const p of Object.values(room.players)) {
+    p.vx = 0;
+    p.vy = 0;
+  }
+}
+
+function serializeState(room) {
+  const cleanPlayers = {};
+  for (const [id, p] of Object.entries(room.players)) {
+    cleanPlayers[id] = {
+      id: p.id,
+      team: p.team,
+      number: p.number,
+      x: p.x,
+      y: p.y,
+      connected: p.connected,
+      playerName: p.playerName
+    };
+  }
+  return {
+    players: cleanPlayers,
+    ball: { x: room.ball.x, y: room.ball.y },
+    mode: room.mode,
+    recording: room.recording
+  };
+}
+
+function applyReplayFrame(room, frameIdx) {
+  const frame = room.replayBuffer[frameIdx];
+  if (!frame) return;
+  frame.p.forEach(([id, x, y]) => {
+    if (room.players[id]) {
+      room.players[id].x = x;
+      room.players[id].y = y;
+    }
+  });
+  room.ball.x = frame.b[0];
+  room.ball.y = frame.b[1];
+}
+
+function releaseJersey(room, ws) {
+  if (!room || !ws.meta) return;
+  const pid = ws.meta.playerId;
+  if (pid && pid !== 'NONE' && room.owners.get(pid) === ws) {
+    room.owners.delete(pid);
+    const p = room.players[pid];
+    if (p) {
+      p.connected = false;
+      p.vx = 0;
+      p.vy = 0;
+      p.playerName = '';
+    }
+  }
+  ws.meta.playerId = 'NONE';
+}
+
+function assignJersey(room, ws, targetId, playerName) {
+  if (targetId === 'NONE') {
+    releaseJersey(room, ws);
+    return { ok: true, playerId: 'NONE' };
+  }
+
+  const target = room.players[targetId];
+  if (!target) return { ok: false, reason: 'Invalid jersey.' };
+
+  const currentOwner = room.owners.get(targetId);
+  if (currentOwner && currentOwner !== ws) {
+    if (!ws.meta.isCoach) {
+      return { ok: false, reason: `Jersey ${targetId} is already taken.` };
+    }
+    // Coach takeover: cleanly unassign previous player
+    releaseJersey(room, currentOwner);
+    if (currentOwner.readyState === WebSocket.OPEN) {
+      currentOwner.send(JSON.stringify({ type: 'CLAIMED', playerId: 'NONE' }));
+      currentOwner.send(JSON.stringify({ type: 'NOTICE', message: 'Coach took control of your jersey.' }));
+    }
+  }
+
+  releaseJersey(room, ws);
+  room.owners.set(targetId, ws);
+  ws.meta.playerId = targetId;
+  target.connected = true;
+  target.playerName = sanitizeName(playerName);
+  target.vx = 0;
+  target.vy = 0;
+  return { ok: true, playerId: targetId };
+}
+
+function findFirstAvailableJersey(room, preferredId) {
+  if (preferredId && preferredId !== 'NONE' && room.players[preferredId] && !room.owners.has(preferredId)) {
+    return preferredId;
+  }
+  for (const team of ['H', 'A']) {
+    for (let i = 1; i <= 15; i++) {
+      const id = `${team}${i}`;
+      if (!room.owners.has(id)) return id;
+    }
+  }
+  return 'NONE';
+}
+
+wss.on('connection', (ws) => {
+  ws.isAlive = true;
+  ws.meta = { room: null, playerId: 'NONE', isCoach: false, playerName: '' };
+
+  ws.on('pong', () => {
+    ws.isAlive = true;
+  });
+
+  ws.on('message', (raw) => {
+    let msg;
+    try {
+      msg = JSON.parse(raw);
+    } catch {
+      return;
+    }
+
+    if (msg.type === 'JOIN_ROOM') {
+      const pin = sanitizePin(msg.pin);
+      if (!pin) {
+        ws.send(JSON.stringify({ type: 'ERROR', message: 'Enter a valid alphanumeric Room PIN.' }));
+        return;
+      }
+
+      const wantsCoach = msg.role === 'COACH';
+      if (wantsCoach && String(msg.passcode || '') !== COACH_PASSCODE) {
+        ws.send(JSON.stringify({ type: 'ERROR', message: 'Invalid Coach Passcode.' }));
+        return;
+      }
+
+      // Leave previous room if re-joining on same socket
+      if (ws.meta.room) {
+        releaseJersey(ws.meta.room, ws);
+        ws.meta.room.clients.delete(ws);
+      }
+
+      const room = getOrCreateRoom(pin);
+      if (!room) {
+        ws.send(JSON.stringify({ type: 'ERROR', message: 'Server room limit reached. Try again later.' }));
+        return;
+      }
+
+      ws.meta.room = room;
+      ws.meta.isCoach = wantsCoach;
+      ws.meta.playerName = sanitizeName(msg.playerName);
+      room.clients.add(ws);
+
+      // Coaches start in Observer mode ('NONE'); Players auto-claim an open jersey
+      let assignedId = 'NONE';
+      if (!wantsCoach) {
+        const openId = findFirstAvailableJersey(room, msg.preferredPlayerId);
+        if (openId !== 'NONE') {
+          const result = assignJersey(room, ws, openId, ws.meta.playerName);
+          if (result.ok) assignedId = result.playerId;
+        }
+      }
+
+      ws.send(JSON.stringify({
+        type: 'JOINED',
+        pin,
+        isCoach: wantsCoach,
+        claimedPlayerId: assignedId,
+        state: serializeState(room),
+        replayLength: room.replayBuffer.length,
+        replayIndex: room.replayIndex,
+        replayPlaying: room.replayPlaying
+      }));
+      return;
+    }
+
+    const room = ws.meta.room;
+    if (!room) return;
+
+    switch (msg.type) {
+      case 'CLAIM_PLAYER': {
+        if (typeof msg.playerName === 'string') {
+          ws.meta.playerName = sanitizeName(msg.playerName);
+        }
+        const res = assignJersey(room, ws, String(msg.playerId || 'NONE'), ws.meta.playerName);
+        if (!res.ok) {
+          ws.send(JSON.stringify({ type: 'NOTICE', message: res.reason }));
+          ws.send(JSON.stringify({ type: 'CLAIMED', playerId: ws.meta.playerId }));
+        } else {
+          ws.send(JSON.stringify({ type: 'CLAIMED', playerId: res.playerId }));
+        }
+        break;
+      }
+
+      case 'INPUT': {
+        const pid = ws.meta.playerId;
+        if (!pid || pid === 'NONE' || room.mode !== 'LIVE') return;
+        const p = room.players[pid];
+        if (!p || room.owners.get(pid) !== ws) return;
+
+        const rawVx = clamp(msg.vx, -1, 1, 0);
+        const rawVy = clamp(msg.vy, -1, 1, 0);
+        const mag = Math.hypot(rawVx, rawVy);
+        const scale = mag > 1 ? 1 / mag : 1;
+        p.vx = rawVx * scale;
+        p.vy = rawVy * scale;
+        p.lastInputAt = Date.now();
+        break;
+      }
+
+      case 'MOVE_BALL': {
+        if (room.mode === 'REPLAY') return;
+        if (!ws.meta.isCoach && (ws.meta.playerId === 'NONE' || room.mode !== 'LIVE')) return;
+        room.ball.x = Number(clamp(msg.x, 0.03, 0.97, room.ball.x).toFixed(4));
+        room.ball.y = Number(clamp(msg.y, 0.04, 0.96, room.ball.y).toFixed(4));
+        break;
+      }
+
+      case 'COACH_DRAG_PLAYER': {
+        if (!ws.meta.isCoach || room.mode === 'REPLAY') return;
+        const p = room.players[msg.playerId];
+        if (!p) return;
+        p.x = Number(clamp(msg.x, 0.03, 0.97, p.x).toFixed(4));
+        p.y = Number(clamp(msg.y, 0.04, 0.96, p.y).toFixed(4));
+        p.vx = 0;
+        p.vy = 0;
+        break;
+      }
+
+      case 'COACH_CMD': {
+        if (!ws.meta.isCoach) return;
+
+        if (msg.cmd === 'SET_FORMATION') {
+          const fresh = createFormation(msg.formation || 'KICKOFF');
+          for (const [id, p] of Object.entries(fresh.players)) {
+            const old = room.players[id];
+            if (old && room.owners.has(id)) {
+              p.connected = true;
+              p.playerName = old.playerName;
+            }
+          }
+          room.players = fresh.players;
+          room.ball = fresh.ball;
+          room.mode = 'LIVE';
+          room.recording = false;
+          room.replayBuffer = [];
+          room.replayIndex = 0;
+          room.replayPlaying = false;
+        } else if (msg.cmd === 'TOGGLE_PAUSE') {
+          if (room.mode === 'REPLAY') return;
+          room.mode = room.mode === 'LIVE' ? 'PAUSED' : 'LIVE';
+          zeroAllVelocities(room);
+        } else if (msg.cmd === 'TOGGLE_RECORD') {
+          room.recording = !room.recording;
+          if (room.recording) {
+            room.replayBuffer = [];
+            room.replayIndex = 0;
+            room.replayPlaying = false;
+            room.mode = 'LIVE';
+          }
+        } else if (msg.cmd === 'TOGGLE_REPLAY') {
+          if (room.mode === 'REPLAY') {
+            room.mode = 'LIVE';
+            room.replayPlaying = false;
+            zeroAllVelocities(room);
+          } else if (room.replayBuffer.length > 0) {
+            room.recording = false;
+            room.mode = 'REPLAY';
+            room.replayPlaying = false;
+            zeroAllVelocities(room);
+            room.replayIndex = room.replayBuffer.length - 1;
+            applyReplayFrame(room, room.replayIndex);
+          }
+        } else if (msg.cmd === 'TOGGLE_REPLAY_PLAY') {
+          if (room.mode !== 'REPLAY' || room.replayBuffer.length === 0) return;
+          if (!room.replayPlaying && room.replayIndex >= room.replayBuffer.length - 1) {
+            room.replayIndex = 0;
+            applyReplayFrame(room, 0);
+          }
+          room.replayPlaying = !room.replayPlaying;
+        } else if (msg.cmd === 'SCRUB_REPLAY') {
+          if (room.replayBuffer.length === 0) return;
+          room.recording = false;
+          room.mode = 'REPLAY';
+          room.replayPlaying = false;
+          zeroAllVelocities(room);
+          const idx = Math.floor(clamp(msg.frame, 0, room.replayBuffer.length - 1, 0));
+          room.replayIndex = idx;
+          applyReplayFrame(room, idx);
+        }
+        break;
+      }
+    }
+  });
+
+  ws.on('close', () => {
+    const room = ws.meta.room;
+    if (!room) return;
+    releaseJersey(room, ws);
+    room.clients.delete(ws);
+    if (room.clients.size === 0) {
+      room.emptySince = Date.now();
+    }
+  });
+});
+
+// 20-second Heartbeat & Empty Room Garbage Collector
+setInterval(() => {
+  for (const ws of wss.clients) {
+    if (!ws.isAlive) {
+      ws.terminate();
+      continue;
+    }
+    ws.isAlive = false;
+    ws.ping();
+  }
+
+  const now = Date.now();
+  for (const [pin, room] of rooms.entries()) {
+    if (room.clients.size === 0 && room.emptySince && now - room.emptySince > EMPTY_ROOM_TTL_MS) {
+      rooms.delete(pin);
+    }
+  }
+}, 20000);
+
+// 30Hz Authoritative Simulation Loop
+setInterval(() => {
+  const now = Date.now();
+
+  for (const room of rooms.values()) {
+    if (room.clients.size === 0) continue;
+
+    if (room.mode === 'LIVE') {
+      for (const p of Object.values(room.players)) {
+        // Watchdog: stop movement if mobile client stopped sending input packets
+        if ((p.vx !== 0 || p.vy !== 0) && now - p.lastInputAt > INPUT_TIMEOUT_MS) {
+          p.vx = 0;
+          p.vy = 0;
+        }
+        if (p.vx !== 0 || p.vy !== 0) {
+          p.x = Number(clamp(p.x + p.vx * MAX_SPEED * DT, 0.03, 0.97, p.x).toFixed(4));
+          p.y = Number(clamp(p.y + p.vy * MAX_SPEED * DT, 0.04, 0.96, p.y).toFixed(4));
+        }
+      }
+
+      if (room.recording) {
+        if (room.replayBuffer.length < MAX_REPLAY_FRAMES) {
+          room.replayBuffer.push({
+            p: Object.values(room.players).map(p => [p.id, p.x, p.y]),
+            b: [room.ball.x, room.ball.y]
+          });
+          room.replayIndex = room.replayBuffer.length - 1;
+        } else {
+          room.recording = false;
+        }
+      }
+    } else if (room.mode === 'REPLAY' && room.replayPlaying) {
+      if (room.replayIndex < room.replayBuffer.length - 1) {
+        room.replayIndex += 1;
+        applyReplayFrame(room, room.replayIndex);
+      } else {
+        room.replayPlaying = false;
+      }
+    }
+
+    const packet = JSON.stringify({
+      type: 'TICK',
+      state: serializeState(room),
+      replayLength: room.replayBuffer.length,
+      replayIndex: room.replayIndex,
+      replayPlaying: room.replayPlaying
+    });
+
+    for (const client of room.clients) {
+      // Backpressure guard for slow mobile networks
+      if (client.readyState === WebSocket.OPEN && client.bufferedAmount < 65536) {
+        client.send(packet);
+      }
+    }
+  }
+}, 1000 / TICK_RATE);
+
+server.listen(PORT, () => {
+  console.log(`Rugby Tactical Server listening on port ${PORT}`);
+});
+```
+
+---
+
+### FILE 3: `public/manifest.json`
+```json
+{
+  "name": "Tactical Pitch - Rugby Walkthrough",
+  "short_name": "Tactical Pitch",
+  "start_url": "/",
+  "display": "fullscreen",
+  "orientation": "landscape",
+  "background_color": "#0f172a",
+  "theme_color": "#10b981"
+}
+```
+
+---
+
+### FILE 4: `public/index.html`
+```html
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <link rel="manifest" href="manifest.json" />
+  <title>Tactical Pitch — Remote Rugby Walkthrough</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <!-- LOBBY / JOIN SCREEN -->
+  <div id="lobby" class="overlay">
+    <div class="card">
+      <h1>Tactical Pitch</h1>
+      <p class="subtitle">Remote Rugby Walkthrough Board</p>
+
+      <label for="roomPin">Room PIN</label>
+      <input id="roomPin" type="text" maxlength="8" placeholder="e.g. 1024" value="1024" autocomplete="off" />
+
+      <label for="playerName">Your Name (Optional)</label>
+      <input id="playerName" type="text" maxlength="14" placeholder="e.g. Siya" autocomplete="off" />
+
+      <div class="role-toggle">
+        <button id="btnRolePlayer" type="button" class="active">Player</button>
+        <button id="btnRoleCoach" type="button">Coach</button>
+      </div>
+
+      <div id="coachAuth" class="hidden">
+        <label for="coachPasscode">Coach Passcode</label>
+        <input id="coachPasscode" type="password" placeholder="Enter Coach Passcode" />
+      </div>
+
+      <button id="btnJoin" type="button" class="primary-btn">Enter Pitch</button>
+      <p id="lobbyError" class="error"></p>
+    </div>
+  </div>
+
+  <!-- MAIN APP SCREEN -->
+  <div id="app" class="hidden">
+    <header id="hud">
+      <div class="hud-group">
+        <span id="roomBadge" class="badge">PIN: ----</span>
+        <span id="modeBadge" class="badge mode-live">LIVE</span>
+        <select id="jerseySelect" aria-label="Select Jersey"></select>
+        <span id="statusDot" class="dot offline" title="Connection Status"></span>
+      </div>
+
+      <!-- Coach-Only Controls -->
+      <div id="coachControls" class="hud-group hidden">
+        <button id="btnPause" type="button">Pause</button>
+        <button id="btnRec" type="button">Record</button>
+        <button id="btnReplayMode" type="button" disabled>Replay</button>
+        <button id="btnReplayPlay" type="button" class="hidden">Play</button>
+        <input id="scrubber" type="range" min="0" max="0" value="0" disabled />
+        <select id="formationSelect" aria-label="Formation Preset">
+          <option value="KICKOFF">Kickoff / Open</option>
+          <option value="SCRUM">Center Scrum</option>
+          <option value="LINEOUT">Lineout (Halfway)</option>
+        </select>
+        <button id="btnReset" type="button">Reset</button>
+      </div>
+
+      <div class="hud-group">
+        <button id="btnBallMode" type="button" title="Toggle tap-to-place ball">Ball Tap: OFF</button>
+      </div>
+    </header>
+
+    <main id="pitchContainer">
+      <canvas id="pitch"></canvas>
+
+      <div id="rotateHint" class="rotate-hint hidden">Rotate phone to landscape for best view</div>
+      <div id="toast" class="toast hidden"></div>
+
+      <!-- Floating Semi-Transparent Virtual Thumbstick -->
+      <div id="joystickZone" class="hidden">
+        <div id="joystickBase">
+          <div id="joystickKnob"></div>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
+```
+
+---
+
+### FILE 5: `public/style.css`
+```css
+* {
+  box-sizing: border-box;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+body, html {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100vh;
+  height: 100dvh;
+  background: #0f172a;
+  color: #f8fafc;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  overflow: hidden;
+  touch-action: none;
+}
+
+.hidden {
+  display: none !important;
+}
+
+/* Lobby Styling */
+.overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.96);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 50;
+  padding: 16px;
+}
+
+.card {
+  background: #1e293b;
+  border: 1px solid #334155;
+  border-radius: 14px;
+  padding: 22px;
+  width: 100%;
+  max-width: 360px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.card h1 {
+  margin: 0;
+  font-size: 1.45rem;
+  color: #10b981;
+}
+
+.subtitle {
+  margin: 0 0 6px 0;
+  font-size: 0.85rem;
+  color: #94a3b8;
+}
+
+label {
+  font-size: 0.8rem;
+  color: #cbd5e1;
+  font-weight: 600;
+}
+
+input[type="text"], input[type="password"], select {
+  background: #0f172a;
+  border: 1px solid #475569;
+  color: #fff;
+  padding: 10px 12px;
+  border-radius: 8px;
+  font-size: 0.95rem;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.role-toggle {
+  display: flex;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.role-toggle button {
+  flex: 1;
+  padding: 10px;
+  background: #0f172a;
+  border: 1px solid #475569;
+  color: #94a3b8;
+  border-radius: 8px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.role-toggle button.active {
+  background: #10b981;
+  color: #064e3b;
+  border-color: #10b981;
+}
+
+.primary-btn {
+  margin-top: 8px;
+  padding: 12px;
+  background: #10b981;
+  color: #064e3b;
+  border: none;
+  border-radius: 8px;
+  font-size: 1rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.primary-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.error {
+  color: #f87171;
+  font-size: 0.85rem;
+  margin: 0;
+  min-height: 18px;
+}
+
+/* Main App Layout */
+#app {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  padding-left: env(safe-area-inset-left);
+  padding-right: env(safe-area-inset-right);
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+#hud {
+  min-height: 46px;
+  background: #1e293b;
+  border-bottom: 1px solid #334155;
+  padding: 4px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  overflow-x: auto;
+  flex-shrink: 0;
+}
+
+.hud-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.badge {
+  background: #0f172a;
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-size: 0.75rem;
+  font-weight: 700;
+  color: #38bdf8;
+}
+
+.badge.mode-live { color: #10b981; }
+.badge.mode-paused { color: #f59e0b; }
+.badge.mode-replay { color: #c084fc; }
+
+#hud select, #hud button {
+  padding: 5px 9px;
+  font-size: 0.78rem;
+  border-radius: 6px;
+  border: 1px solid #475569;
+  background: #0f172a;
+  color: #f8fafc;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+#hud button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+#hud button.recording {
+  background: #dc2626;
+  border-color: #ef4444;
+  color: #fff;
+}
+
+#hud button.active-btn {
+  background: #f59e0b;
+  color: #000;
+  border-color: #fbbf24;
+}
+
+#scrubber {
+  width: 110px;
+  accent-color: #c084fc;
+}
+
+.dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.dot.online { background: #10b981; }
+.dot.reconnecting { background: #f59e0b; }
+.dot.offline { background: #ef4444; }
+
+#pitchContainer {
+  position: relative;
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  background: #0b3d20;
+}
+
+canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.rotate-hint {
+  position: absolute;
+  bottom: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: rgba(15, 23, 42, 0.85);
+  border: 1px solid #475569;
+  color: #e2e8f0;
+  padding: 6px 12px;
+  border-radius: 20px;
+  font-size: 0.78rem;
+  pointer-events: none;
+  z-index: 15;
+}
+
+.toast {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: rgba(15, 23, 42, 0.92);
+  border: 1px solid #f59e0b;
+  color: #fef3c7;
+  padding: 7px 14px;
+  border-radius: 8px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  pointer-events: none;
+  z-index: 30;
+}
+
+/* Floating Semi-Transparent Virtual Thumbstick */
+#joystickZone {
+  position: absolute;
+  right: max(18px, env(safe-area-inset-right));
+  bottom: max(18px, env(safe-area-inset-bottom));
+  width: 144px;
+  height: 144px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 20;
+}
+
+#joystickBase {
+  width: 120px;
+  height: 120px;
+  border-radius: 50%;
+  background: rgba(15, 23, 42, 0.38);
+  border: 2px solid rgba(255, 255, 255, 0.4);
+  position: relative;
+  backdrop-filter: blur(2px);
+}
+
+#joystickKnob {
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  background: rgba(16, 185, 129, 0.85);
+  border: 2px solid #fff;
+  position: absolute;
+  top: 34px;
+  left: 34px;
+  pointer-events: none;
+}
+```
+
+---
+
+### FILE 6: `public/app.js`
+```javascript
+const lobby = document.getElementById('lobby');
+const appEl = document.getElementById('app');
+const roomPinInput = document.getElementById('roomPin');
+const playerNameInput = document.getElementById('playerName');
+const btnRolePlayer = document.getElementById('btnRolePlayer');
+const btnRoleCoach = document.getElementById('btnRoleCoach');
+const coachAuth = document.getElementById('coachAuth');
+const coachPasscodeInput = document.getElementById('coachPasscode');
+const btnJoin = document.getElementById('btnJoin');
+const lobbyError = document.getElementById('lobbyError');
+
+const roomBadge = document.getElementById('roomBadge');
+const modeBadge = document.getElementById('modeBadge');
+const jerseySelect = document.getElementById('jerseySelect');
+const statusDot = document.getElementById('statusDot');
+const coachControls = document.getElementById('coachControls');
+const btnPause = document.getElementById('btnPause');
+const btnRec = document.getElementById('btnRec');
+const btnReplayMode = document.getElementById('btnReplayMode');
+const btnReplayPlay = document.getElementById('btnReplayPlay');
+const scrubber = document.getElementById('scrubber');
+const formationSelect = document.getElementById('formationSelect');
+const btnReset = document.getElementById('btnReset');
+const btnBallMode = document.getElementById('btnBallMode');
+const toastEl = document.getElementById('toast');
+const rotateHint = document.getElementById('rotateHint');
+
+const canvas = document.getElementById('pitch');
+const ctx = canvas.getContext('2d');
+const joyZone = document.getElementById('joystickZone');
+const joyBase = document.getElementById('joystickBase');
+const joyKnob = document.getElementById('joystickKnob');
+
+let selectedRole = 'PLAYER';
+let ws = null;
+let hasJoined = false;
+let sessionConfig = null;
+let reconnectTimer = null;
+let reconnectDelay = 1500;
+let wakeLock = null;
+
+let myPlayerId = 'NONE';
+let isCoach = false;
+let ballTapMode = false;
+let targetState = null;
+let renderPlayers = {};
+let renderBall = { x: 0.5, y: 0.5 };
+let lastRosterSig = '';
+let toastTimer = null;
+
+// Pitch viewport box (maintains 1.65:1 rugby field ratio inside canvas)
+let pitchRect = { x: 0, y: 0, w: 100, h: 60 };
+
+// Build Jersey Dropdown
+function initJerseyDropdown() {
+  jerseySelect.innerHTML = '';
+  const noneOpt = document.createElement('option');
+  noneOpt.value = 'NONE';
+  noneOpt.textContent = 'Observer (No Jersey)';
+  jerseySelect.appendChild(noneOpt);
+
+  ['H', 'A'].forEach(team => {
+    for (let i = 1; i <= 15; i++) {
+      const opt = document.createElement('option');
+      opt.value = `${team}${i}`;
+      opt.textContent = `${team === 'H' ? 'Green' : 'Red'} #${i}`;
+      jerseySelect.appendChild(opt);
+    }
+  });
+}
+initJerseyDropdown();
+
+function showToast(text, duration = 2600) {
+  toastEl.textContent = text;
+  toastEl.classList.remove('hidden');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.add('hidden'), duration);
+}
+
+async function requestWakeLock() {
+  if ('wakeLock' in navigator && document.visibilityState === 'visible') {
+    try {
+      wakeLock = await navigator.wakeLock.request('screen');
+    } catch {
+      // Ignored if battery saver or unsupported browser
+    }
+  }
+}
+
+// Role Toggle
+btnRolePlayer.onclick = () => {
+  selectedRole = 'PLAYER';
+  btnRolePlayer.classList.add('active');
+  btnRoleCoach.classList.remove('active');
+  coachAuth.classList.add('hidden');
+};
+
+btnRoleCoach.onclick = () => {
+  selectedRole = 'COACH';
+  btnRoleCoach.classList.add('active');
+  btnRolePlayer.classList.remove('active');
+  coachAuth.classList.remove('hidden');
+  coachPasscodeInput.focus();
+};
+
+// Support Enter key in lobby
+[roomPinInput, playerNameInput, coachPasscodeInput].forEach(el => {
+  el.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') btnJoin.click();
+  });
+});
+
+function connectSocket(isReconnect = false) {
+  if (ws) {
+    ws.onclose = null;
+    ws.onerror = null;
+    try { ws.close(); } catch {}
+  }
+
+  const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  ws = new WebSocket(`${protocol}//${location.host}`);
+
+  if (!isReconnect) {
+    btnJoin.disabled = true;
+    btnJoin.textContent = 'Connecting...';
+    lobbyError.textContent = '';
+  } else {
+    statusDot.className = 'dot reconnecting';
+  }
+
+  ws.onopen = () => {
+    reconnectDelay = 1500;
+    statusDot.className = 'dot online';
+    ws.send(JSON.stringify({
+      type: 'JOIN_ROOM',
+      pin: sessionConfig.pin,
+      role: sessionConfig.role,
+      passcode: sessionConfig.passcode,
+      playerName: sessionConfig.playerName,
+      preferredPlayerId: myPlayerId !== 'NONE' ? myPlayerId : undefined
+    }));
+  };
+
+  ws.onmessage = (e) => {
+    let msg;
+    try { msg = JSON.parse(e.data); } catch { return; }
+
+    if (msg.type === 'ERROR') {
+      lobbyError.textContent = msg.message;
+      btnJoin.disabled = false;
+      btnJoin.textContent = 'Enter Pitch';
+      hasJoined = false;
+      ws.onclose = null;
+      ws.close();
+      return;
+    }
+
+    if (msg.type === 'NOTICE') {
+      showToast(msg.message);
+      return;
+    }
+
+    if (msg.type === 'JOINED') {
+      hasJoined = true;
+      isCoach = msg.isCoach;
+      myPlayerId = msg.claimedPlayerId || 'NONE';
+      targetState = msg.state;
+
+      roomBadge.textContent = `PIN: ${msg.pin}`; jerseySelect.value = myPlayerId; updateJoystickVisibility();  lobby.classList.add('hidden'); appEl.classList.remove('hidden'); btnJoin.disabled = false; btnJoin.textContent = 'Enter Pitch';  if (isCoach) { coachControls.classList.remove('hidden'); } else { coachControls.classList.add('hidden'); }  syncHud(msg.replayLength, msg.replayIndex, msg.replayPlaying); updateRosterLabels(msg.state.players); requestWakeLock(); if (isReconnect) showToast('Reconnected!'); return; }  if (msg.type === 'CLAIMED') { myPlayerId = msg.playerId \vert{}\vert{} 'NONE'; jerseySelect.value = myPlayerId; updateJoystickVisibility(); forceResetStick(); return; }  if (msg.type === 'TICK') { targetState = msg.state; if (targetState.mode !== 'LIVE') forceResetStick(); syncHud(msg.replayLength, msg.replayIndex, msg.replayPlaying); updateRosterLabels(msg.state.players); } };  ws.onerror = () => { if (!hasJoined) { lobbyError.textContent = 'Connection failed. If using free cloud hosting, wait 30s for server wake-up and retry.'; btnJoin.disabled = false; btnJoin.textContent = 'Enter Pitch'; } };  ws.onclose = () => { statusDot.className = 'dot offline'; forceResetStick(); if (hasJoined && sessionConfig) { statusDot.className = 'dot reconnecting'; showToast('Connection lost. Reconnecting...', 4000); clearTimeout(reconnectTimer); reconnectTimer = setTimeout(() => { reconnectDelay = Math.min(8000, reconnectDelay * 1.5); connectSocket(true); }, reconnectDelay); } else { btnJoin.disabled = false; btnJoin.textContent = 'Enter Pitch'; } }; }  btnJoin.onclick = () => { const pin = roomPinInput.value.trim(); if (!pin) { lobbyError.textContent = 'Please enter a Room PIN.'; return; } sessionConfig = { pin, role: selectedRole, passcode: coachPasscodeInput.value, playerName: playerNameInput.value.trim() }; connectSocket(false); };  function updateJoystickVisibility() { if (myPlayerId && myPlayerId !== 'NONE') { joyZone.classList.remove('hidden'); } else { joyZone.classList.add('hidden'); } }  jerseySelect.onchange = () => { if (ws && ws.readyState === WebSocket.OPEN) { ws.send(JSON.stringify({ type: 'CLAIM_PLAYER', playerId: jerseySelect.value, playerName: sessionConfig ? sessionConfig.playerName : '' })); } };  function updateRosterLabels(players) { if (!players) return; const sig = Object.values(players) .map(p => `${p.id}:${p.connected ? 1 : 0}:${p.playerName}:${p.id === myPlayerId ? 1 : 0}`) .join('\vert{}'); if (sig === lastRosterSig) return; lastRosterSig = sig;  for (const opt of jerseySelect.options) { if (opt.value === 'NONE') continue; const p = players[opt.value]; if (!p) continue; const base = `${p.team === 'home' ? 'Green' : 'Red'} #${p.number}`; if (p.id === myPlayerId) { opt.textContent = `${base} (You)`;
+    } else if (p.connected) {
+      opt.textContent = `${base} (${p.playerName || 'Taken'})`;
+    } else {
+      opt.textContent = base;
+    }
+  }
+}
+
+function syncHud(replayLength = 0, replayIndex = 0, replayPlaying = false) {
+  if (!targetState) return;
+  const mode = targetState.mode;
+
+  modeBadge.textContent = mode;
+  modeBadge.className = `badge mode-${mode.toLowerCase()}`;  btnPause.disabled = mode === 'REPLAY'; btnPause.textContent = mode === 'PAUSED' ? 'Resume' : 'Pause';  btnRec.textContent = targetState.recording ? 'Stop Rec' : 'Record'; btnRec.classList.toggle('recording', targetState.recording);  btnReplayMode.disabled = replayLength === 0 && mode !== 'REPLAY'; btnReplayMode.textContent = mode === 'REPLAY' ? 'Exit Replay' : 'Replay'; btnReplayMode.classList.toggle('active-btn', mode === 'REPLAY');  btnReplayPlay.classList.toggle('hidden', mode !== 'REPLAY'); btnReplayPlay.textContent = replayPlaying ? 'Pause Replay' : 'Play Replay';  scrubber.max = Math.max(0, replayLength - 1); scrubber.disabled = replayLength === 0; if (document.activeElement !== scrubber) { scrubber.value = Math.min(replayIndex, Math.max(0, replayLength - 1)); } }  // Coach Commands function sendCoachCmd(payload) { if (ws && ws.readyState === WebSocket.OPEN) { ws.send(JSON.stringify({ type: 'COACH_CMD', ...payload })); } }  btnPause.onclick = () => sendCoachCmd({ cmd: 'TOGGLE_PAUSE' }); btnRec.onclick = () => sendCoachCmd({ cmd: 'TOGGLE_RECORD' }); btnReplayMode.onclick = () => sendCoachCmd({ cmd: 'TOGGLE_REPLAY' }); btnReplayPlay.onclick = () => sendCoachCmd({ cmd: 'TOGGLE_REPLAY_PLAY' }); scrubber.oninput = () => sendCoachCmd({ cmd: 'SCRUB_REPLAY', frame: Number(scrubber.value) }); btnReset.onclick = () => sendCoachCmd({ cmd: 'SET_FORMATION', formation: formationSelect.value });  // Ball Tap Toggle btnBallMode.onclick = () => { ballTapMode = !ballTapMode; btnBallMode.textContent = ballTapMode ? 'Ball Tap: ON' : 'Ball Tap: OFF'; btnBallMode.classList.toggle('active-btn', ballTapMode); };  // Coordinate Mapping function canvasToPitch(clientX, clientY) { const rect = canvas.getBoundingClientRect(); const cx = clientX - rect.left; const cy = clientY - rect.top; const nx = (cx - pitchRect.x) / pitchRect.w; const ny = (cy - pitchRect.y) / pitchRect.h; return { nx: Math.max(0.03, Math.min(0.97, nx)), ny: Math.max(0.04, Math.min(0.96, ny)), cx, cy }; }  // Canvas Pointer Events: Ball Tap & Coach Drag-and-Drop let dragTarget = null; let dragPointerId = null; let lastDragSend = 0;  canvas.addEventListener('pointerdown', (e) => { if (!targetState \vert{}\vert{} targetState.mode === 'REPLAY') return; const { nx, ny, cx, cy } = canvasToPitch(e.clientX, e.clientY);  if (ballTapMode) { if (ws && ws.readyState === WebSocket.OPEN) { ws.send(JSON.stringify({ type: 'MOVE_BALL', x: nx, y: ny })); } return; }  if (!isCoach) return;  const radius = Math.max(12, Math.min(pitchRect.w, pitchRect.h) * 0.036); const bx = pitchRect.x + renderBall.x * pitchRect.w; const by = pitchRect.y + renderBall.y * pitchRect.h;  if (Math.hypot(cx - bx, cy - by) <= radius * 1.45) { dragTarget = { type: 'BALL' }; dragPointerId = e.pointerId; canvas.setPointerCapture(e.pointerId); return; }  for (const [id, rp] of Object.entries(renderPlayers)) { const px = pitchRect.x + rp.x * pitchRect.w; const py = pitchRect.y + rp.y * pitchRect.h; if (Math.hypot(cx - px, cy - py) <= radius * 1.35) { dragTarget = { type: 'PLAYER', id }; dragPointerId = e.pointerId; canvas.setPointerCapture(e.pointerId); return; } } });  canvas.addEventListener('pointermove', (e) => { if (!dragTarget \vert{}\vert{} e.pointerId !== dragPointerId) return; const now = performance.now(); if (now - lastDragSend < 30) return; lastDragSend = now; sendDragUpdate(e.clientX, e.clientY); });  function endDrag(e) { if (!dragTarget \vert{}\vert{} e.pointerId !== dragPointerId) return; sendDragUpdate(e.clientX, e.clientY); dragTarget = null; dragPointerId = null; }  canvas.addEventListener('pointerup', endDrag); canvas.addEventListener('pointercancel', endDrag);  function sendDragUpdate(clientX, clientY) { if (!ws \vert{}\vert{} ws.readyState !== WebSocket.OPEN \vert{}\vert{} !dragTarget) return; const { nx, ny } = canvasToPitch(clientX, clientY); if (dragTarget.type === 'BALL') { ws.send(JSON.stringify({ type: 'MOVE_BALL', x: nx, y: ny })); } else if (dragTarget.type === 'PLAYER') { ws.send(JSON.stringify({ type: 'COACH_DRAG_PLAYER', playerId: dragTarget.id, x: nx, y: ny })); } }  // Virtual Thumbstick let activePointer = null; let origin = { x: 0, y: 0 }; let vector = { vx: 0, vy: 0 }; const MAX_RADIUS = 45;  joyZone.addEventListener('pointerdown', (e) => { e.preventDefault(); e.stopPropagation(); if (myPlayerId === 'NONE' \vert{}\vert{} !targetState \vert{}\vert{} targetState.mode !== 'LIVE') return; activePointer = e.pointerId; joyZone.setPointerCapture(e.pointerId); const rect = joyBase.getBoundingClientRect(); origin = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }; updateStick(e.clientX, e.clientY); sendInput(); });  joyZone.addEventListener('pointermove', (e) => { if (e.pointerId !== activePointer) return; updateStick(e.clientX, e.clientY); });  function forceResetStick() { const wasActive = activePointer !== null \vert{}\vert{} vector.vx !== 0 \vert{}\vert{} vector.vy !== 0; activePointer = null; vector = { vx: 0, vy: 0 }; joyKnob.style.transform = 'translate(0px, 0px)'; if (wasActive) sendInput(); }  function releaseStick(e) { if (e.pointerId !== activePointer) return; forceResetStick(); }  joyZone.addEventListener('pointerup', releaseStick); joyZone.addEventListener('pointercancel', releaseStick); window.addEventListener('blur', forceResetStick); document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') { forceResetStick(); } else { requestWakeLock(); } });  function updateStick(clientX, clientY) { const dx = clientX - origin.x; const dy = clientY - origin.y; const dist = Math.hypot(dx, dy); const clamped = Math.min(dist, MAX_RADIUS); const angle = Math.atan2(dy, dx); const kx = Math.cos(angle) * clamped; const ky = Math.sin(angle) * clamped;  joyKnob.style.transform = `translate(${kx}px, ${ky}px)`; vector = { vx: +(kx / MAX_RADIUS).toFixed(3), vy: +(ky / MAX_RADIUS).toFixed(3) }; }  function sendInput() { if (ws && ws.readyState === WebSocket.OPEN && myPlayerId !== 'NONE') { ws.send(JSON.stringify({ type: 'INPUT', vx: vector.vx, vy: vector.vy })); } }  setInterval(() => { if (activePointer !== null) sendInput(); }, 33);  // Canvas Layout & Portrait Hint function updateCanvasGeometry() { const cw = canvas.clientWidth; const ch = canvas.clientHeight; const dpr = Math.min(window.devicePixelRatio \vert{}\vert{} 1, 2.5); const targetW = Math.round(cw * dpr); const targetH = Math.round(ch * dpr);  if (canvas.width !== targetW \vert{}\vert{} canvas.height !== targetH) { canvas.width = targetW; canvas.height = targetH; }  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);  // Aspect-ratio-preserving rugby pitch box (1.65:1) const aspect = 1.65; let pw = cw; let ph = cw / aspect; if (ph > ch) { ph = ch; pw = ch * aspect; } pitchRect = { x: (cw - pw) / 2, y: (ch - ph) / 2, w: pw, h: ph };  rotateHint.classList.toggle('hidden', cw >= ch); return { cw, ch }; }  function drawPitch(cw, ch) { // Surrounding apron ctx.fillStyle = '#0b3d20'; ctx.fillRect(0, 0, cw, ch);  const { x, y, w, h } = pitchRect;  // Mowed turf stripes ctx.fillStyle = '#15803d'; ctx.fillRect(x, y, w, h); ctx.fillStyle = '#166534'; const stripeW = w / 10; for (let i = 0; i < 10; i += 2) { ctx.fillRect(x + i * stripeW, y, stripeW, h); }  ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)'; ctx.lineWidth = 2;  // Outer perimeter (Dead-ball & Touchlines) const topY = y + h * 0.05; const botY = y + h * 0.95; ctx.strokeRect(x + w * 0.03, topY, w * 0.94, h * 0.90);  // Solid vertical lines: Try lines, 22m lines, Halfway [0.10, 0.276, 0.50, 0.724, 0.90].forEach(lx => { ctx.beginPath(); ctx.moveTo(x + lx * w, topY); ctx.lineTo(x + lx * w, botY); ctx.stroke(); });  // Dashed 5m & 10m lines ctx.setLineDash([6, 6]); [0.14, 0.42, 0.58, 0.86].forEach(lx => { ctx.beginPath(); ctx.moveTo(x + lx * w, topY); ctx.lineTo(x + lx * w, botY); ctx.stroke(); });  // Horizontal 5m & 15m tramlines [0.12, 0.26, 0.74, 0.88].forEach(ly => { ctx.beginPath(); ctx.moveTo(x + w * 0.10, y + ly * h); ctx.lineTo(x + w * 0.90, y + ly * h); ctx.stroke(); }); ctx.setLineDash([]);  // Goalposts on try lines ctx.fillStyle = '#f8fafc'; [0.10, 0.90].forEach(gx => { ctx.beginPath(); ctx.arc(x + gx * w, y + 0.45 * h, 3, 0, Math.PI * 2); ctx.arc(x + gx * w, y + 0.55 * h, 3, 0, Math.PI * 2); ctx.fill(); }); }  // Framerate-Independent Render Loop let lastFrameTime = performance.now();  function render(now) { const dt = Math.min(0.1, Math.max(0.001, (now - lastFrameTime) / 1000)); lastFrameTime = now; const smooth = 1 - Math.exp(-16 * dt);  const { cw, ch } = updateCanvasGeometry(); drawPitch(cw, ch);  if (targetState) { const { x: ox, y: oy, w, h } = pitchRect; const radius = Math.max(11, Math.min(w, h) * 0.033);  for (const [id, p] of Object.entries(targetState.players)) { if (!renderPlayers[id]) { renderPlayers[id] = { x: p.x, y: p.y }; } else { const dist = Math.hypot(p.x - renderPlayers[id].x, p.y - renderPlayers[id].y); if (dist > 0.22) { // Snap immediately on formation reset or replay jump renderPlayers[id].x = p.x; renderPlayers[id].y = p.y; } else { renderPlayers[id].x += (p.x - renderPlayers[id].x) * smooth; renderPlayers[id].y += (p.y - renderPlayers[id].y) * smooth; } }  const px = ox + renderPlayers[id].x * w; const py = oy + renderPlayers[id].y * h;  // Player Circle ctx.beginPath(); ctx.arc(px, py, radius, 0, Math.PI * 2); ctx.fillStyle = p.team === 'home' ? '#10b981' : '#ef4444'; ctx.fill();  // Ring: Cyan = You, Gold = Active Teammate, White = Unclaimed if (id === myPlayerId) { ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 3.5; } else if (p.connected) { ctx.strokeStyle = '#facc15'; ctx.lineWidth = 2.5; } else { ctx.strokeStyle = 'rgba(255,255,255,0.75)'; ctx.lineWidth = 1.2; } ctx.stroke();  // Jersey Number ctx.fillStyle = '#ffffff'; ctx.font = `bold ${Math.round(radius * 0.85)}px system-ui`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(p.number, px, py);
+
+      // Player Name Tag
+      if (p.playerName) {
+        ctx.font = `600 ${Math.max(9, Math.round(radius * 0.55))}px system-ui`;
+        ctx.fillStyle = '#f8fafc';
+        ctx.fillText(p.playerName, px, py + radius + 9);
+      }
+    }
+
+    // Rugby Ball
+    const ballDist = Math.hypot(targetState.ball.x - renderBall.x, targetState.ball.y - renderBall.y);
+    if (ballDist > 0.25) {
+      renderBall.x = targetState.ball.x;
+      renderBall.y = targetState.ball.y;
+    } else {
+      renderBall.x += (targetState.ball.x - renderBall.x) * smooth;
+      renderBall.y += (targetState.ball.y - renderBall.y) * smooth;
+    }
+
+    const bx = ox + renderBall.x * w;
+    const by = oy + renderBall.y * h;
+
+    ctx.save();
+    ctx.translate(bx, by);
+    ctx.rotate(-0.4);
+    ctx.beginPath();
+    ctx.ellipse(0, 0, radius * 0.72, radius * 0.45, 0, 0, Math.PI * 2);
+    ctx.fillStyle = '#f8fafc';
+    ctx.fill();
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  requestAnimationFrame(render);
+}
+
+requestAnimationFrame(render);
+```
+
+---
+
+### DEPLOYMENT CHECKLIST (FOR CLAUDE / IT SPECIALIST)
+1. **Local Test:** Run `npm install && npm start`, then open `http://localhost:3000` in two tabs (one as Coach with passcode `BOKKE2027`, one as Player) to test live movement, coach drag-and-drop, recording, and synchronized replay playback.
+2. **Free Cloud Hosting (Render.com or Railway.app):**
+   - Push `rugby-tactical-remote` to a private GitHub repo.
+   - Create a Web Service with Build Command `npm install` and Start Command `npm start`.
+   - Set environment variable `COACH_PASSCODE` to your team's private passcode.
+   - Open the URL 2 minutes before your team call if using Render's free tier so the container wakes up before players join.
+

@@ -1,0 +1,6 @@
+{
+  "name": "Tactical Pitch",
+  "description": "Real-time remote multiplayer rugby tactical walkthrough board with live 2D pitch, thumbstick movement, coach drag-and-drop, formation presets, and synchronized replay.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

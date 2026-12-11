@@ -1,0 +1,355 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: deny all reads/writes by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 32 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidMemberDocId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidJerseyId(id) {
+      return id is string && id.matches('^(H|A)([1-9]|1[0-5])$');
+    }
+
+    function isValidCoordX(val) {
+      return val is number && val >= 0.03 && val <= 0.97;
+    }
+
+    function isValidCoordY(val) {
+      return val is number && val >= 0.04 && val <= 0.96;
+    }
+
+    function isValidArrow(a) {
+      return a is map &&
+             a.keys().hasAll(['id', 'startX', 'startY', 'endX', 'endY', 'team', 'jerseyId']) &&
+             a.keys().hasOnly(['id', 'startX', 'startY', 'endX', 'endY', 'team', 'jerseyId']) &&
+             a.id is string && a.id.size() >= 1 && a.id.size() <= 40 &&
+             isValidCoordX(a.startX) &&
+             isValidCoordY(a.startY) &&
+             isValidCoordX(a.endX) &&
+             isValidCoordY(a.endY) &&
+             a.team in ['home', 'away', 'coach'] &&
+             (a.jerseyId == '' || isValidJerseyId(a.jerseyId));
+    }
+
+    function isValidRoom(data) {
+      return data.pin is string && data.pin.size() >= 1 && data.pin.size() <= 12 &&
+             data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128 &&
+             data.coachUids is list && data.coachUids.size() <= 10 &&
+             (data.coachUids.size() == 0 || data.coachUids[0] is string) &&
+             data.memberUids is list && data.memberUids.size() >= 1 && data.memberUids.size() <= 60 &&
+             data.memberUids[0] is string &&
+             data.coachPasscode is string && data.coachPasscode.size() >= 4 && data.coachPasscode.size() <= 24 &&
+             data.mode in ['LIVE', 'PAUSED', 'REPLAY'] &&
+             data.formation in ['KICKOFF', 'SCRUM', 'CENTER_SCRUM', 'LEFT_SCRUM', 'RIGHT_SCRUM', 'LINEOUT', 'LEFT_LINEOUT', 'RIGHT_LINEOUT'] &&
+             (!('fieldZone' in data) || data.fieldZone in ['OWN_22', 'OWN_10', 'HALFWAY', 'OPP_10', 'OPP_22']) &&
+             (!('lineoutSize' in data) || data.lineoutSize in ['THREE_MAN', 'FOUR_MAN', 'FIVE_MAN', 'SIX_MAN', 'SEVEN_MAN']) &&
+             data.recording is bool &&
+             isValidCoordX(data.ballX) &&
+             isValidCoordY(data.ballY) &&
+             (!('ballCarrierJerseyId' in data) || data.ballCarrierJerseyId == '' || isValidJerseyId(data.ballCarrierJerseyId)) &&
+             (!('arrows' in data) || (data.arrows is list && data.arrows.size() <= 30 && (data.arrows.size() == 0 || isValidArrow(data.arrows[0])))) &&
+             data.replayCount is int && data.replayCount >= 0 && data.replayCount <= 5400 &&
+             data.replayIndex is int && data.replayIndex >= 0 && data.replayIndex <= 5400 &&
+             data.replayPlaying is bool &&
+             (!('notice' in data) || (data.notice is string && data.notice.size() <= 120)) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidPlayer(data) {
+      return isValidJerseyId(data.jerseyId) &&
+             data.team in ['home', 'away'] &&
+             data.number is int && data.number >= 1 && data.number <= 15 &&
+             isValidCoordX(data.x) &&
+             isValidCoordY(data.y) &&
+             data.ownerUid is string && data.ownerUid.size() <= 128 &&
+             data.ownerName is string && data.ownerName.size() <= 14 &&
+             data.memberUids is list && data.memberUids.size() >= 1 && data.memberUids.size() <= 60 &&
+             data.memberUids[0] is string &&
+             data.coachUids is list && data.coachUids.size() <= 10 &&
+             (data.coachUids.size() == 0 || data.coachUids[0] is string) &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidReplaySync(data) {
+      return isValidId(data.roomId) &&
+             data.memberUids is list && data.memberUids.size() >= 1 && data.memberUids.size() <= 60 &&
+             data.memberUids[0] is string &&
+             data.coachUids is list && data.coachUids.size() <= 10 &&
+             (data.coachUids.size() == 0 || data.coachUids[0] is string) &&
+             data.frameIndex is int && data.frameIndex >= 0 && data.frameIndex <= 5400 &&
+             data.totalFrames is int && data.totalFrames >= 0 && data.totalFrames <= 5400 &&
+             data.playing is bool &&
+             isValidCoordX(data.ballX) &&
+             isValidCoordY(data.ballY) &&
+             data.xs is list && data.xs.size() == 30 && data.xs[0] is number &&
+             data.ys is list && data.ys.size() == 30 && data.ys[0] is number &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidVoiceStream(data) {
+      return data.speakerUid is string && data.speakerUid.size() >= 1 && data.speakerUid.size() <= 128 &&
+             data.speakerName is string && data.speakerName.size() <= 14 &&
+             (data.jerseyId == 'NONE' || isValidJerseyId(data.jerseyId)) &&
+             data.speaking is bool &&
+             data.seq is int && data.seq >= 0 &&
+             data.sampleRate == 8000 &&
+             data.audioB64 is string && data.audioB64.size() <= 8192 &&
+             data.memberUids is list && data.memberUids.size() >= 1 && data.memberUids.size() <= 60 &&
+             data.memberUids[0] is string &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    match /rooms/{roomId} {
+      allow get: if isSignedIn() && isValidId(roomId);
+      allow list: if isSignedIn() && request.auth.uid in existing().memberUids;
+
+      allow create: if isSignedIn() &&
+                       isValidId(roomId) &&
+                       incoming().keys().hasAll([
+                         'pin', 'createdByUid', 'coachUids', 'memberUids', 'coachPasscode',
+                         'mode', 'formation', 'recording', 'ballX', 'ballY',
+                         'replayCount', 'replayIndex', 'replayPlaying', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'pin', 'createdByUid', 'coachUids', 'memberUids', 'coachPasscode',
+                         'mode', 'formation', 'fieldZone', 'lineoutSize', 'recording', 'ballX', 'ballY', 'ballCarrierJerseyId', 'arrows',
+                         'replayCount', 'replayIndex', 'replayPlaying', 'notice', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidRoom(incoming()) &&
+                       incoming().pin == roomId &&
+                       incoming().createdByUid == request.auth.uid &&
+                       request.auth.uid in incoming().memberUids &&
+                       incoming().memberUids.size() == 1 &&
+                       (incoming().coachUids.size() == 0 ||
+                        (incoming().coachUids.size() == 1 && request.auth.uid in incoming().coachUids));
+
+      allow update: if isSignedIn() &&
+                       isValidId(roomId) &&
+                       isValidRoom(incoming()) &&
+                       incoming().pin == existing().pin &&
+                       incoming().createdByUid == existing().createdByUid &&
+                       incoming().coachPasscode == existing().coachPasscode &&
+                       incoming().createdAt == existing().createdAt && (
+                         // Action 1: Join room member list (append self only)
+                         (
+                           incoming().memberUids.hasAll(existing().memberUids) &&
+                           incoming().memberUids.size() <= existing().memberUids.size() + 1 &&
+                           request.auth.uid in incoming().memberUids &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt'])
+                         ) ||
+                         // Action 2: Unlock Coach role (append self to coachUids & memberUids)
+                         (
+                           incoming().coachUids.hasAll(existing().coachUids) &&
+                           incoming().coachUids.size() <= existing().coachUids.size() + 1 &&
+                           request.auth.uid in incoming().coachUids &&
+                           incoming().memberUids.hasAll(existing().memberUids) &&
+                           request.auth.uid in incoming().memberUids &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['coachUids', 'memberUids', 'updatedAt'])
+                         ) ||
+                         // Action 3: Active member moves or passes rugby ball in LIVE mode
+                         (
+                           request.auth.uid in existing().memberUids &&
+                           existing().mode == 'LIVE' &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['ballX', 'ballY', 'ballCarrierJerseyId', 'updatedAt'])
+                         ) ||
+                         // Action 4: Coach updates room mode, formation, recording, replay, ball, arrows, or notice
+                         (
+                           request.auth.uid in existing().coachUids &&
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'mode', 'formation', 'fieldZone', 'lineoutSize', 'recording', 'ballX', 'ballY', 'ballCarrierJerseyId', 'arrows',
+                             'replayCount', 'replayIndex', 'replayPlaying', 'notice', 'updatedAt'
+                           ])
+                         )
+                       );
+
+      allow delete: if isSignedIn() && isValidId(roomId) && existing().createdByUid == request.auth.uid;
+
+      match /players/{jerseyId} {
+        allow get: if isSignedIn() && isValidId(roomId) && isValidJerseyId(jerseyId) &&
+                      request.auth.uid in existing().memberUids;
+        allow list: if isSignedIn() && request.auth.uid in existing().memberUids;
+
+        allow create: if isSignedIn() &&
+                         isValidId(roomId) &&
+                         isValidJerseyId(jerseyId) &&
+                         incoming().keys().hasAll([
+                           'jerseyId', 'team', 'number', 'x', 'y',
+                           'ownerUid', 'ownerName', 'memberUids', 'coachUids', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'jerseyId', 'team', 'number', 'x', 'y',
+                           'ownerUid', 'ownerName', 'memberUids', 'coachUids', 'updatedAt'
+                         ]) &&
+                         isValidPlayer(incoming()) &&
+                         incoming().jerseyId == jerseyId &&
+                         request.auth.uid in incoming().memberUids &&
+                         (incoming().ownerUid == '' || incoming().ownerUid == request.auth.uid) &&
+                         existsAfter(/databases/$(database)/documents/rooms/$(roomId));
+
+        allow update: if isSignedIn() &&
+                         isValidId(roomId) &&
+                         isValidJerseyId(jerseyId) &&
+                         isValidPlayer(incoming()) &&
+                         incoming().jerseyId == existing().jerseyId &&
+                         incoming().team == existing().team &&
+                         incoming().number == existing().number && (
+                           // Action 1: Joining member adds self to denormalized memberUids
+                           (
+                             incoming().memberUids.hasAll(existing().memberUids) &&
+                             incoming().memberUids.size() <= existing().memberUids.size() + 1 &&
+                             request.auth.uid in incoming().memberUids &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt'])
+                           ) ||
+                           // Action 2: Authorized room coach syncs self into denormalized coachUids
+                           (
+                             request.auth.uid in getAfter(/databases/$(database)/documents/rooms/$(roomId)).data.coachUids &&
+                             incoming().coachUids.hasAll(existing().coachUids) &&
+                             request.auth.uid in incoming().coachUids &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['coachUids', 'memberUids', 'updatedAt'])
+                           ) ||
+                           // Action 3: Player claims an unclaimed jersey
+                           (
+                             request.auth.uid in existing().memberUids &&
+                             existing().ownerUid == '' &&
+                             incoming().ownerUid == request.auth.uid &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['ownerUid', 'ownerName', 'updatedAt'])
+                           ) ||
+                           // Action 4: Player releases their own jersey
+                           (
+                             request.auth.uid in existing().memberUids &&
+                             existing().ownerUid == request.auth.uid &&
+                             incoming().ownerUid == '' &&
+                             incoming().ownerName == '' &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['ownerUid', 'ownerName', 'updatedAt'])
+                           ) ||
+                           // Action 5: Owning player moves their own jersey token
+                           (
+                             request.auth.uid in existing().memberUids &&
+                             existing().ownerUid == request.auth.uid &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['x', 'y', 'updatedAt'])
+                           ) ||
+                           // Action 6: Coach drags any player, takes over jersey, or resets formation
+                           (
+                             request.auth.uid in existing().coachUids &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['x', 'y', 'ownerUid', 'ownerName', 'updatedAt'])
+                           )
+                         );
+
+        allow delete: if false;
+      }
+
+      match /replaySync/{syncId} {
+        allow get: if isSignedIn() && isValidId(roomId) && syncId == 'current' &&
+                      request.auth.uid in existing().memberUids;
+        allow list: if isSignedIn() && request.auth.uid in existing().memberUids;
+
+        allow create: if isSignedIn() &&
+                         isValidId(roomId) &&
+                         syncId == 'current' &&
+                         incoming().keys().hasAll([
+                           'roomId', 'memberUids', 'coachUids', 'frameIndex', 'totalFrames',
+                           'playing', 'ballX', 'ballY', 'xs', 'ys', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'roomId', 'memberUids', 'coachUids', 'frameIndex', 'totalFrames',
+                           'playing', 'ballX', 'ballY', 'xs', 'ys', 'updatedAt'
+                         ]) &&
+                         isValidReplaySync(incoming()) &&
+                         incoming().roomId == roomId &&
+                         request.auth.uid in incoming().memberUids &&
+                         existsAfter(/databases/$(database)/documents/rooms/$(roomId));
+
+        allow update: if isSignedIn() &&
+                         isValidId(roomId) &&
+                         syncId == 'current' &&
+                         isValidReplaySync(incoming()) &&
+                         incoming().roomId == existing().roomId && (
+                           // Action 1: Joining member adds self to memberUids
+                           (
+                             incoming().memberUids.hasAll(existing().memberUids) &&
+                             incoming().memberUids.size() <= existing().memberUids.size() + 1 &&
+                             request.auth.uid in incoming().memberUids &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt'])
+                           ) ||
+                           // Action 2: Authorized room coach syncs self into coachUids
+                           (
+                             request.auth.uid in getAfter(/databases/$(database)/documents/rooms/$(roomId)).data.coachUids &&
+                             incoming().coachUids.hasAll(existing().coachUids) &&
+                             request.auth.uid in incoming().coachUids &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['coachUids', 'memberUids', 'updatedAt'])
+                           ) ||
+                           // Action 3: Coach broadcasts replay frame state
+                           (
+                             request.auth.uid in existing().coachUids &&
+                             incoming().diff(existing()).affectedKeys().hasOnly([
+                               'frameIndex', 'totalFrames', 'playing', 'ballX', 'ballY', 'xs', 'ys', 'updatedAt'
+                             ])
+                           )
+                         );
+
+        allow delete: if false;
+      }
+
+      match /voice/{speakerUid} {
+        allow get: if isSignedIn() && isValidId(roomId) && isValidMemberDocId(speakerUid) &&
+                      request.auth.uid in existing().memberUids;
+        allow list: if isSignedIn() && request.auth.uid in existing().memberUids;
+
+        allow create: if isSignedIn() &&
+                         isValidId(roomId) &&
+                         isValidMemberDocId(speakerUid) &&
+                         speakerUid == request.auth.uid &&
+                         incoming().keys().hasAll([
+                           'speakerUid', 'speakerName', 'jerseyId', 'speaking',
+                           'seq', 'sampleRate', 'audioB64', 'memberUids', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'speakerUid', 'speakerName', 'jerseyId', 'speaking',
+                           'seq', 'sampleRate', 'audioB64', 'memberUids', 'updatedAt'
+                         ]) &&
+                         isValidVoiceStream(incoming()) &&
+                         incoming().speakerUid == request.auth.uid &&
+                         request.auth.uid in incoming().memberUids &&
+                         exists(/databases/$(database)/documents/rooms/$(roomId)) &&
+                         request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomId)).data.memberUids;
+
+        allow update: if isSignedIn() &&
+                         isValidId(roomId) &&
+                         isValidMemberDocId(speakerUid) &&
+                         speakerUid == request.auth.uid &&
+                         isValidVoiceStream(incoming()) &&
+                         incoming().speakerUid == existing().speakerUid &&
+                         request.auth.uid in incoming().memberUids &&
+                         exists(/databases/$(database)/documents/rooms/$(roomId)) &&
+                         request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomId)).data.memberUids &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'speakerName', 'jerseyId', 'speaking', 'seq', 'sampleRate', 'audioB64', 'memberUids', 'updatedAt'
+                         ]);
+
+        allow delete: if isSignedIn() && isValidId(roomId) && speakerUid == request.auth.uid;
+      }
+    }
+  }
+}

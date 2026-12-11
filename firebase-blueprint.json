@@ -1,0 +1,313 @@
+{
+  "entities": {
+    "TacticalRoom": {
+      "title": "TacticalRoom",
+      "description": "Shared PIN-protected rugby tactical walkthrough room state.",
+      "type": "object",
+      "properties": {
+        "pin": {
+          "type": "string",
+          "description": "Alphanumeric room PIN matching document ID (1-12 chars)."
+        },
+        "createdByUid": {
+          "type": "string",
+          "description": "UID of the authenticated user who created the room."
+        },
+        "coachUids": {
+          "type": "array",
+          "description": "Bounded list (max 10) of coach UIDs authorized in this room."
+        },
+        "memberUids": {
+          "type": "array",
+          "description": "Bounded list (max 60) of member UIDs in this room."
+        },
+        "coachPasscode": {
+          "type": "string",
+          "description": "Room coach passcode (4-24 chars)."
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["LIVE", "PAUSED", "REPLAY"],
+          "description": "Current tactical board mode."
+        },
+        "formation": {
+          "type": "string",
+          "enum": ["KICKOFF", "CENTER_SCRUM", "LEFT_SCRUM", "RIGHT_SCRUM", "LEFT_LINEOUT", "RIGHT_LINEOUT"],
+          "description": "Active preset rugby setup."
+        },
+        "fieldZone": {
+          "type": "string",
+          "enum": ["OWN_22", "OWN_10", "HALFWAY", "OPP_10", "OPP_22"],
+          "description": "Field position mark for the active setup."
+        },
+        "lineoutSize": {
+          "type": "string",
+          "enum": ["THREE_MAN", "FOUR_MAN", "FIVE_MAN", "SIX_MAN", "SEVEN_MAN"],
+          "description": "Total forwards involved in lineout setups (3-man to 7-man)."
+        },
+        "recording": {
+          "type": "boolean",
+          "description": "Whether coach replay recording is active."
+        },
+        "ballX": {
+          "type": "number",
+          "description": "Normalized rugby ball X coordinate (0.03 to 0.97)."
+        },
+        "ballY": {
+          "type": "number",
+          "description": "Normalized rugby ball Y coordinate (0.04 to 0.96)."
+        },
+        "ballCarrierJerseyId": {
+          "type": "string",
+          "description": "Jersey ID carrying the ball (H1..H15 or A1..A15), or empty string if loose."
+        },
+        "arrows": {
+          "type": "array",
+          "description": "Bounded list (max 30) of coach-drawn running arrows {id, startX, startY, endX, endY, team, jerseyId}."
+        },
+        "replayCount": {
+          "type": "integer",
+          "description": "Total recorded frames in active replay (0 to 5400)."
+        },
+        "replayIndex": {
+          "type": "integer",
+          "description": "Current replay frame index (0 to 5400)."
+        },
+        "replayPlaying": {
+          "type": "boolean",
+          "description": "Whether replay playback is currently advancing."
+        },
+        "notice": {
+          "type": "string",
+          "description": "Optional room status notice (max 120 chars)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation (FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": [
+        "pin",
+        "createdByUid",
+        "coachUids",
+        "memberUids",
+        "coachPasscode",
+        "mode",
+        "formation",
+        "recording",
+        "ballX",
+        "ballY",
+        "replayCount",
+        "replayIndex",
+        "replayPlaying",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RoomPlayer": {
+      "title": "RoomPlayer",
+      "description": "Single jersey token (H1-H15 or A1-A15) inside a tactical room.",
+      "type": "object",
+      "properties": {
+        "jerseyId": {
+          "type": "string",
+          "description": "Jersey document ID (H1..H15 or A1..A15)."
+        },
+        "team": {
+          "type": "string",
+          "enum": ["home", "away"],
+          "description": "Team side (home = Green, away = Red)."
+        },
+        "number": {
+          "type": "integer",
+          "description": "Rugby jersey number 1 to 15."
+        },
+        "x": {
+          "type": "number",
+          "description": "Normalized pitch X coordinate (0.03 to 0.97)."
+        },
+        "y": {
+          "type": "number",
+          "description": "Normalized pitch Y coordinate (0.04 to 0.96)."
+        },
+        "ownerUid": {
+          "type": "string",
+          "description": "UID of the player controlling this jersey, or empty string if unclaimed."
+        },
+        "ownerName": {
+          "type": "string",
+          "description": "Optional display name of controlling player (max 14 chars)."
+        },
+        "memberUids": {
+          "type": "array",
+          "description": "Denormalized member UIDs from parent room (max 60)."
+        },
+        "coachUids": {
+          "type": "array",
+          "description": "Denormalized coach UIDs from parent room (max 10)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": [
+        "jerseyId",
+        "team",
+        "number",
+        "x",
+        "y",
+        "ownerUid",
+        "ownerName",
+        "memberUids",
+        "coachUids",
+        "updatedAt"
+      ]
+    },
+    "ReplaySyncFrame": {
+      "title": "ReplaySyncFrame",
+      "description": "Synchronized replay frame broadcast by the coach to all room members.",
+      "type": "object",
+      "properties": {
+        "roomId": {
+          "type": "string",
+          "description": "Parent room PIN."
+        },
+        "memberUids": {
+          "type": "array",
+          "description": "Denormalized member UIDs from parent room (max 60)."
+        },
+        "coachUids": {
+          "type": "array",
+          "description": "Denormalized coach UIDs from parent room (max 10)."
+        },
+        "frameIndex": {
+          "type": "integer",
+          "description": "Current frame index (0 to 5400)."
+        },
+        "totalFrames": {
+          "type": "integer",
+          "description": "Total frame count (0 to 5400)."
+        },
+        "playing": {
+          "type": "boolean",
+          "description": "Whether replay playback is active."
+        },
+        "ballX": {
+          "type": "number",
+          "description": "Normalized ball X coordinate (0.03 to 0.97)."
+        },
+        "ballY": {
+          "type": "number",
+          "description": "Normalized ball Y coordinate (0.04 to 0.96)."
+        },
+        "xs": {
+          "type": "array",
+          "description": "Fixed 30-element array of X coordinates for H1..H15, A1..A15."
+        },
+        "ys": {
+          "type": "array",
+          "description": "Fixed 30-element array of Y coordinates for H1..H15, A1..A15."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last sync update (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": [
+        "roomId",
+        "memberUids",
+        "coachUids",
+        "frameIndex",
+        "totalFrames",
+        "playing",
+        "ballX",
+        "ballY",
+        "xs",
+        "ys",
+        "updatedAt"
+      ]
+    },
+    "VoiceStream": {
+      "title": "VoiceStream",
+      "description": "Real-time compressed voice chunk slot for a single authenticated room member.",
+      "type": "object",
+      "properties": {
+        "speakerUid": {
+          "type": "string",
+          "description": "UID of the speaking member matching the document ID."
+        },
+        "speakerName": {
+          "type": "string",
+          "description": "Display name of the speaking member (max 14 chars)."
+        },
+        "jerseyId": {
+          "type": "string",
+          "description": "Active jersey ID (H1..H15, A1..A15, or NONE)."
+        },
+        "speaking": {
+          "type": "boolean",
+          "description": "Whether the member's microphone is actively transmitting."
+        },
+        "seq": {
+          "type": "integer",
+          "description": "Monotonic packet sequence counter."
+        },
+        "sampleRate": {
+          "type": "integer",
+          "description": "Audio sample rate in Hz (8000)."
+        },
+        "audioB64": {
+          "type": "string",
+          "description": "Base64-encoded IMA-ADPCM 4-bit mono audio chunk (max 8192 chars)."
+        },
+        "memberUids": {
+          "type": "array",
+          "description": "Denormalized member UIDs from parent room (max 60)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last audio packet (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": [
+        "speakerUid",
+        "speakerName",
+        "jerseyId",
+        "speaking",
+        "seq",
+        "sampleRate",
+        "audioB64",
+        "memberUids",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/rooms/{roomId}": {
+      "schema": { "$ref": "#/entities/TacticalRoom" },
+      "description": "Shared tactical walkthrough rooms indexed by PIN."
+    },
+    "/rooms/{roomId}/players/{jerseyId}": {
+      "schema": { "$ref": "#/entities/RoomPlayer" },
+      "description": "30 interactive rugby player tokens (H1-H15, A1-A15) inside a room."
+    },
+    "/rooms/{roomId}/replaySync/{syncId}": {
+      "schema": { "$ref": "#/entities/ReplaySyncFrame" },
+      "description": "Current synchronized replay frame document ('current') for a room."
+    },
+    "/rooms/{roomId}/voice/{speakerUid}": {
+      "schema": { "$ref": "#/entities/VoiceStream" },
+      "description": "Real-time voice audio channel document per room member UID."
+    }
+  }
+}
