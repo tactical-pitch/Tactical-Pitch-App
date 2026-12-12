@@ -6,6 +6,7 @@ import com.example.model.FormationPresets
 import com.example.model.FormationType
 import com.example.model.PitchMode
 import com.example.model.RoomPlayer
+import com.example.model.SessionTeamMode
 import com.example.model.UserRole
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -24,6 +25,8 @@ data class WebSocketTickState(
   val isCoach: Boolean = false,
   val claimedJerseyId: String = FormationPresets.OBSERVER_JERSEY,
   val mode: PitchMode = PitchMode.LIVE,
+  val teamMode: SessionTeamMode = SessionTeamMode.TWO_TEAMS,
+  val playersPerTeam: Int = FormationPresets.MAX_PLAYERS_PER_TEAM,
   val recording: Boolean = false,
   val ballX: Double = 0.5,
   val ballY: Double = 0.5,
@@ -205,6 +208,11 @@ class WebSocketTacticalClient {
       isCoach = isCoach,
       claimedJerseyId = claimed,
       mode = PitchMode.fromRaw(stateObj.optString("mode", "LIVE")),
+      teamMode = SessionTeamMode.fromRaw(stateObj.optString("teamMode", "TWO_TEAMS")),
+      playersPerTeam =
+        FormationPresets.sanitizePlayersPerTeam(
+          stateObj.optInt("playersPerTeam", FormationPresets.MAX_PLAYERS_PER_TEAM)
+        ),
       recording = stateObj.optBoolean("recording", false),
       ballX = ballObj?.optDouble("x", 0.5) ?: 0.5,
       ballY = ballObj?.optDouble("y", 0.5) ?: 0.5,

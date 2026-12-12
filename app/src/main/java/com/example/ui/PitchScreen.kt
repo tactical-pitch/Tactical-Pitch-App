@@ -2,6 +2,8 @@ package com.example.ui
 
 import android.Manifest
 import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.pm.PackageManager
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
@@ -46,6 +48,8 @@ import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Draw
 import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Group
+import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.Pause
@@ -98,6 +102,7 @@ import com.example.model.FormationPresets
 import com.example.model.FormationType
 import com.example.model.LineoutSize
 import com.example.model.PitchMode
+import com.example.model.SessionTeamMode
 import com.example.ui.components.CastToTvDialog
 import com.example.ui.components.RugbyPitchCanvas
 import com.example.ui.components.TvBroadcastPitchView
@@ -131,6 +136,7 @@ fun PitchScreen(
   onToggleReplayPlay: () -> Unit,
   onScrubReplay: (Int) -> Unit,
   onSetFormation: (FormationType, FieldZone, LineoutSize) -> Unit,
+  onSetSessionSquadConfig: (SessionTeamMode, Int) -> Unit,
   onSetMicEnabled: (Boolean) -> Unit,
   onToggleSoundEnabled: () -> Unit,
   onMicPermissionDenied: (String) -> Unit,
@@ -168,7 +174,7 @@ fun PitchScreen(
 
   // Keep screen awake during active tactical walkthrough
   DisposableEffect(context) {
-    val window = (context as? Activity)?.window
+    val window = context.findActivity()?.window
     window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     onDispose {
       window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -246,6 +252,8 @@ fun PitchScreen(
         JerseyDropdown(
           myJerseyId = state.myJerseyId,
           players = state.players,
+          teamMode = state.teamMode,
+          playersPerTeam = state.playersPerTeam,
           onSelectJersey = onSelectJersey,
         )
 
@@ -491,6 +499,34 @@ fun PitchScreen(
           )
 
           HudButton(
+            label = state.teamMode.shortLabel,
+            icon =
+              if (state.teamMode == SessionTeamMode.ONE_TEAM) Icons.Filled.Group
+              else Icons.Filled.Groups,
+            containerColor =
+              if (state.teamMode == SessionTeamMode.ONE_TEAM) SkyBluePrimary else Navy900,
+            contentColor =
+              if (state.teamMode == SessionTeamMode.ONE_TEAM) Navy950 else PureWhite,
+            borderColor =
+              if (state.teamMode == SessionTeamMode.ONE_TEAM) SkyBluePrimary else Navy600,
+            onClick = {
+              val nextMode =
+                if (state.teamMode == SessionTeamMode.TWO_TEAMS) SessionTeamMode.ONE_TEAM
+                else SessionTeamMode.TWO_TEAMS
+              onSetSessionSquadConfig(nextMode, state.playersPerTeam)
+            },
+            testTag = "coach_team_mode_button",
+          )
+
+          PlayersPerTeamDropdown(
+            playersPerTeam = state.playersPerTeam,
+            teamMode = state.teamMode,
+            onSelectCount = { count ->
+              onSetSessionSquadConfig(state.teamMode, count)
+            },
+          )
+
+          HudButton(
             label = "Reset",
             icon = Icons.Filled.RestartAlt,
             onClick = { onSetFormation(selectedFormation, selectedZone, selectedLineoutSize) },
@@ -582,6 +618,8 @@ fun PitchScreen(
         isCoach = state.isCoach,
         mode = state.mode,
         ballTapMode = state.ballTapMode,
+        teamMode = state.teamMode,
+        playersPerTeam = state.playersPerTeam,
         arrows = state.arrows,
         arrowDrawMode = state.arrowDrawMode,
         arrowAnchorJerseyId = state.arrowAnchorJerseyId,
@@ -708,6 +746,8 @@ private fun HudButton(
 private fun JerseyDropdown(
   myJerseyId: String,
   players: Map<String, com.example.model.RoomPlayer>,
+  teamMode: SessionTeamMode,
+  playersPerTeam: Int,
   onSelectJersey: (String) -> Unit,
 ) {
   var expanded by remember { mutableStateOf(false) }
@@ -716,9 +756,9 @@ private fun JerseyDropdown(
     if (myJerseyId == FormationPresets.OBSERVER_JERSEY) {
       "Observer"
     } else {
-      val team = if (myJerseyId.startsWith("H")) "Green" else "Red"
-      "$team #${myJerseyId.drop(1)}"
+      "${FormationPresets.teamLabelForJersey(myJerseyId)} #${myJerseyId.drop(1)}"
     }
+  val activeJerseys = FormationPresets.activeJerseyIds(teamMode, playersPerTeam)
 
   Box {
     OutlinedButton(
@@ -726,7 +766,7 @@ private fun JerseyDropdown(
       shape = RoundedCornerShape(8.dp),
       border = BorderStroke(1.dp, Navy600),
       contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-      modifier = Modifier.height(36.dp).testTag("jersey_dropdown_button"),
+      modifier = Modifier.minimumInteractiveComponentSize().height(36.dp).testTag("jersey_dropdown_button"),
     ) {
       Text(text = currentLabel, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = PureWhite)
       Icon(
@@ -749,9 +789,9 @@ private fun JerseyDropdown(
           onSelectJersey(FormationPresets.OBSERVER_JERSEY)
         },
       )
-      FormationPresets.ALL_JERSEY_IDS.forEach { id ->
+      activeJerseys.forEach { id ->
         val p = players[id]
-        val base = "${if (id.startsWith("H")) "Green" else "Red"} #${id.drop(1)}"
+        val base = "${FormationPresets.teamLabelForJersey(id)} #${id.drop(1)}"
         val label =
           when {
             id == myJerseyId -> "$base (You)"
@@ -773,6 +813,70 @@ private fun JerseyDropdown(
           onClick = {
             expanded = false
             onSelectJersey(id)
+          },
+        )
+      }
+    }
+  }
+}
+
+@Composable
+private fun PlayersPerTeamDropdown(
+  playersPerTeam: Int,
+  teamMode: SessionTeamMode,
+  onSelectCount: (Int) -> Unit,
+) {
+  var expanded by remember { mutableStateOf(false) }
+  val buttonLabel =
+    if (teamMode == SessionTeamMode.ONE_TEAM) "Players: $playersPerTeam"
+    else "Players: ${playersPerTeam}v${playersPerTeam}"
+
+  Box {
+    OutlinedButton(
+      onClick = { expanded = true },
+      shape = RoundedCornerShape(8.dp),
+      border = BorderStroke(1.dp, Navy600),
+      contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+      modifier =
+        Modifier.minimumInteractiveComponentSize()
+          .height(36.dp)
+          .testTag("coach_players_count_dropdown_button"),
+    ) {
+      Text(text = buttonLabel, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = SkyBluePrimary)
+      Icon(
+        imageVector = Icons.Filled.ArrowDropDown,
+        contentDescription = "Select players per team",
+        tint = SkyBluePrimary,
+        modifier = Modifier.size(18.dp),
+      )
+    }
+
+    DropdownMenu(
+      expanded = expanded,
+      onDismissRequest = { expanded = false },
+      modifier = Modifier.background(Navy800),
+    ) {
+      (FormationPresets.MAX_PLAYERS_PER_TEAM downTo FormationPresets.MIN_PLAYERS_PER_TEAM).forEach { count ->
+        val suffix =
+          when (count) {
+            15 -> " (Full XV)"
+            10 -> " (10s)"
+            7 -> " (7s)"
+            else -> ""
+          }
+        val itemLabel =
+          if (teamMode == SessionTeamMode.ONE_TEAM) "$count Players$suffix"
+          else "$count per side (${count}v${count})$suffix"
+        DropdownMenuItem(
+          text = {
+            Text(
+              text = itemLabel,
+              color = if (count == playersPerTeam) SkyBluePrimary else PureWhite,
+            )
+          },
+          onClick = {
+            expanded = false
+            onSelectCount(count)
           },
         )
       }
@@ -937,3 +1041,10 @@ private fun FieldZoneDropdown(
     }
   }
 }
+
+private tailrec fun Context.findActivity(): Activity? =
+  when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+  }

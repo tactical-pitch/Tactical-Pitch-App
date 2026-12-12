@@ -45,6 +45,15 @@
           "enum": ["THREE_MAN", "FOUR_MAN", "FIVE_MAN", "SIX_MAN", "SEVEN_MAN"],
           "description": "Total forwards involved in lineout setups (3-man to 7-man)."
         },
+        "teamMode": {
+          "type": "string",
+          "enum": ["TWO_TEAMS", "ONE_TEAM"],
+          "description": "Whether the pitch shows two teams (Light Blue vs Red) or one team only (Light Blue)."
+        },
+        "playersPerTeam": {
+          "type": "integer",
+          "description": "Active players displayed per team on the field (1 to 15)."
+        },
         "recording": {
           "type": "boolean",
           "description": "Whether coach replay recording is active."
@@ -122,7 +131,7 @@
         "team": {
           "type": "string",
           "enum": ["home", "away"],
-          "description": "Team side (home = Green, away = Red)."
+          "description": "Team side (home = Light Blue, away = Red)."
         },
         "number": {
           "type": "integer",

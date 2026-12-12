@@ -31,7 +31,7 @@
     <string name="cast_dialog_title">Cast Pitch to Smart TV</string>
     <string name="cast_open_settings">Open Smart TV Cast Settings</string>
     <string name="cast_mirror_mode_title">Full-Screen TV Mirror View</string>
-    <string name="cast_mirror_mode_desc">Hide player controls and thumbstick so full-screen mirroring shows only the pitch and all 30 players.</string>
+    <string name="cast_mirror_mode_desc">Hide player controls and thumbstick so full-screen mirroring shows only the pitch and active players.</string>
     <string name="cast_exit_tv_view">Exit TV View</string>
     <string name="mic_on">Mic: ON</string>
     <string name="mic_off">Mic: OFF</string>

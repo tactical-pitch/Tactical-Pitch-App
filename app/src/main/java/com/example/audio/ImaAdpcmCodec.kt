@@ -100,6 +100,7 @@ object ImaAdpcmCodec {
     val payloadLen = encoded.size - 4
     if (payloadLen <= 0) return ShortArray(0)
     val sampleCount = payloadLen * 2 - if (hasOddTail) 1 else 0
+    if (sampleCount <= 0) return ShortArray(0)
     val out = ShortArray(sampleCount)
 
     var sampleIdx = 0

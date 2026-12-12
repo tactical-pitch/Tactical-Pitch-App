@@ -73,6 +73,16 @@ enum class UserRole {
   COACH,
 }
 
+enum class SessionTeamMode(val displayName: String, val shortLabel: String) {
+  TWO_TEAMS("2 Teams (Light Blue vs Red)", "2 Teams"),
+  ONE_TEAM("1 Team Only (Light Blue)", "1 Team");
+
+  companion object {
+    fun fromRaw(raw: String?): SessionTeamMode =
+      entries.firstOrNull { it.name == raw } ?: TWO_TEAMS
+  }
+}
+
 enum class ConnectionBackend {
   FIREBASE_CLOUD,
   CUSTOM_WEBSOCKET,
@@ -117,6 +127,8 @@ data class TacticalRoom(
   val formation: String = FormationType.KICKOFF.name,
   val fieldZone: String = FieldZone.HALFWAY.name,
   val lineoutSize: String = LineoutSize.SEVEN_MAN.name,
+  val teamMode: String = SessionTeamMode.TWO_TEAMS.name,
+  val playersPerTeam: Long = 15L,
   val recording: Boolean = false,
   val ballX: Double = 0.5,
   val ballY: Double = 0.5,
@@ -212,10 +224,36 @@ object FormationPresets {
 
   private const val PIN_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
+  const val MIN_PLAYERS_PER_TEAM = 1
+  const val MAX_PLAYERS_PER_TEAM = 15
+
   val ALL_JERSEY_IDS: List<String> = buildList {
     for (i in 1..15) add("H$i")
     for (i in 1..15) add("A$i")
   }
+
+  fun sanitizePlayersPerTeam(count: Int): Int =
+    count.coerceIn(MIN_PLAYERS_PER_TEAM, MAX_PLAYERS_PER_TEAM)
+
+  fun isJerseyActive(
+    jerseyId: String,
+    teamMode: SessionTeamMode,
+    playersPerTeam: Int,
+  ): Boolean {
+    if (jerseyId !in ALL_JERSEY_IDS) return false
+    if (teamMode == SessionTeamMode.ONE_TEAM && jerseyId.startsWith("A")) return false
+    val num = jerseyId.drop(1).toIntOrNull() ?: return false
+    return num in 1..sanitizePlayersPerTeam(playersPerTeam)
+  }
+
+  fun activeJerseyIds(
+    teamMode: SessionTeamMode,
+    playersPerTeam: Int,
+  ): List<String> =
+    ALL_JERSEY_IDS.filter { isJerseyActive(it, teamMode, playersPerTeam) }
+
+  fun teamLabelForJersey(jerseyId: String): String =
+    if (jerseyId.startsWith("H")) "Light Blue" else "Red"
 
   fun generatePrivatePin(length: Int = 6): String =
     buildString(length) {
@@ -234,16 +272,30 @@ object FormationPresets {
     formation: FormationType,
     zone: FieldZone,
     lineoutSize: LineoutSize,
-  ): String =
-    if (formation.isLineout) {
-      "${formation.displayName} (${lineoutSize.shortLabel}) • ${zone.displayName}"
-    } else {
-      "${formation.displayName} • ${zone.displayName}"
-    }
+    teamMode: SessionTeamMode = SessionTeamMode.TWO_TEAMS,
+    playersPerTeam: Int = MAX_PLAYERS_PER_TEAM,
+  ): String {
+    val setupPart =
+      if (formation.isLineout) {
+        "${formation.displayName} (${lineoutSize.shortLabel}) • ${zone.displayName}"
+      } else {
+        "${formation.displayName} • ${zone.displayName}"
+      }
+    val safeCount = sanitizePlayersPerTeam(playersPerTeam)
+    val squadPart =
+      when {
+        teamMode == SessionTeamMode.ONE_TEAM -> "1 Team ($safeCount)"
+        safeCount < MAX_PLAYERS_PER_TEAM -> "${safeCount}v${safeCount}"
+        else -> ""
+      }
+    return if (squadPart.isNotEmpty()) "$setupPart • $squadPart" else setupPart
+  }
 
-  fun clampX(x: Double): Double = x.coerceIn(0.04, 0.96)
+  fun clampX(x: Double): Double =
+    if (x.isNaN() || x.isInfinite()) 0.5 else x.coerceIn(0.04, 0.96)
 
-  fun clampY(y: Double): Double = y.coerceIn(0.04, 0.96)
+  fun clampY(y: Double): Double =
+    if (y.isNaN() || y.isInfinite()) 0.5 else y.coerceIn(0.04, 0.96)
 
   fun carriedBallOffset(carrierJerseyId: String, x: Double, y: Double): Pair<Double, Double> {
     val dx = 0.017

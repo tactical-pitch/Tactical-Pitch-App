@@ -66,7 +66,7 @@ fun VirtualThumbstick(
               }
             },
             onDrag = { change, dragAmount ->
-              if (!latestEnabled) {
+              if (!latestEnabled || maxRadiusPx <= 0f) {
                 resetKnob()
                 return@detectDragGestures
               }

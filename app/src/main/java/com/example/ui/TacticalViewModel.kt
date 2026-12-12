@@ -18,11 +18,13 @@ import com.example.model.PitchMode
 import com.example.model.ReplayFrame
 import com.example.model.ReplaySyncFrame
 import com.example.model.RoomPlayer
+import com.example.model.SessionTeamMode
 import com.example.model.TacticalArrow
 import com.example.model.TacticalRoom
 import com.example.model.UiState
 import com.example.model.UserRole
 import com.google.firebase.firestore.FirebaseFirestoreException
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -52,6 +54,8 @@ data class PitchUiState(
   val formation: FormationType = FormationType.KICKOFF,
   val fieldZone: FieldZone = FieldZone.HALFWAY,
   val lineoutSize: LineoutSize = LineoutSize.SEVEN_MAN,
+  val teamMode: SessionTeamMode = SessionTeamMode.TWO_TEAMS,
+  val playersPerTeam: Int = FormationPresets.MAX_PLAYERS_PER_TEAM,
   val recording: Boolean = false,
   val ballX: Double = 0.5,
   val ballY: Double = 0.5,
@@ -136,9 +140,10 @@ class TacticalViewModel(
   private val toastState = MutableStateFlow<String?>(null)
   private val localPlayerOverride = MutableStateFlow<Triple<String, Double, Double>?>(null)
   private val localBallCarrierOverride = MutableStateFlow<String?>(null)
+  private val localSquadConfigOverride = MutableStateFlow<Pair<SessionTeamMode, Int>?>(null)
 
   @Volatile private var latestMemberUids: List<String> = listOf(currentUserId)
-  private var voiceSeq: Long = 0L
+  private val voiceSeq = AtomicLong(0L)
 
   private val voiceManager: SquadVoiceManager? =
     appContext?.let { ctx ->
@@ -154,7 +159,7 @@ class TacticalViewModel(
               _lobbyState.value.playerNameInput.ifBlank {
                 initialDisplayName.substringBefore(" ")
               }
-            val seq = ++voiceSeq
+            val seq = voiceSeq.incrementAndGet()
             viewModelScope.launch {
               repository.publishVoiceChunk(
                 roomPin = session.first,
@@ -262,6 +267,7 @@ class TacticalViewModel(
     val localArrows: List<TacticalArrow>?,
     val localOverride: Triple<String, Double, Double>?,
     val carrierOverride: String?,
+    val squadConfigOverride: Pair<SessionTeamMode, Int>?,
     val toast: String?,
   )
 
@@ -272,9 +278,21 @@ class TacticalViewModel(
     val activeSpeakers: List<String>,
   )
 
+  private data class OverrideBundle(
+    val posOv: Triple<String, Double, Double>?,
+    val carrierOv: String?,
+    val arrowsOv: List<TacticalArrow>?,
+    val squadOv: Pair<SessionTeamMode, Int>?,
+  )
+
   private val localOverridesFlow =
-    combine(localPlayerOverride, localBallCarrierOverride, localArrowsOverride) { posOv, carrierOv, arrowsOv ->
-      Triple(posOv, carrierOv, arrowsOv)
+    combine(
+      localPlayerOverride,
+      localBallCarrierOverride,
+      localArrowsOverride,
+      localSquadConfigOverride,
+    ) { posOv, carrierOv, arrowsOv, squadOv ->
+      OverrideBundle(posOv, carrierOv, arrowsOv, squadOv)
     }
 
   private val arrowModeFlow =
@@ -313,8 +331,7 @@ class TacticalViewModel(
       val ballTap = values[2] as Boolean
       @Suppress("UNCHECKED_CAST")
       val arrowMode = values[3] as Pair<Boolean, String?>
-      @Suppress("UNCHECKED_CAST")
-      val overrides = values[4] as Triple<Triple<String, Double, Double>?, String?, List<TacticalArrow>?>
+      val overrides = values[4] as OverrideBundle
       val toast = values[5] as String?
       LocalBundle(
         isCoach = coach,
@@ -322,9 +339,10 @@ class TacticalViewModel(
         ballTapMode = ballTap,
         arrowDrawMode = arrowMode.first,
         arrowAnchorJerseyId = arrowMode.second,
-        localArrows = overrides.third,
-        localOverride = overrides.first,
-        carrierOverride = overrides.second,
+        localArrows = overrides.arrowsOv,
+        localOverride = overrides.posOv,
+        carrierOverride = overrides.carrierOv,
+        squadConfigOverride = overrides.squadOv,
         toast = toast,
       )
     }
@@ -352,6 +370,7 @@ class TacticalViewModel(
             toastMessage = local.toast,
           )
         } else {
+          val squadOv = local.squadConfigOverride
           PitchUiState(
             inRoom = true,
             roomPin = tick.pin.ifBlank { session.first },
@@ -359,6 +378,8 @@ class TacticalViewModel(
             isCoach = tick.isCoach,
             myJerseyId = tick.claimedJerseyId,
             mode = tick.mode,
+            teamMode = squadOv?.first ?: tick.teamMode,
+            playersPerTeam = squadOv?.second ?: tick.playersPerTeam,
             recording = tick.recording,
             ballX = tick.ballX,
             ballY = tick.ballY,
@@ -383,21 +404,13 @@ class TacticalViewModel(
         val playersMap = core.players.associateBy { it.jerseyId }
         val mode = PitchMode.fromRaw(room?.mode)
         val sync = core.replaySync
-
-        // If a coach took over our jersey remotely, sync myJerseyId cleanly
-        val ownedOnServer = playersMap.values.firstOrNull { it.ownerUid == currentUserId }?.jerseyId
-        if (local.myJerseyId != FormationPresets.OBSERVER_JERSEY && playersMap.isNotEmpty()) {
-          val currentOwnedDoc = playersMap[local.myJerseyId]
-          if (currentOwnedDoc != null && currentOwnedDoc.ownerUid != currentUserId) {
-            myJerseyState.value = ownedOnServer ?: FormationPresets.OBSERVER_JERSEY
-            forceResetStick()
-          }
-        }
-
-        if (room != null && room.notice.isNotBlank() && room.notice != lastSeenNotice) {
-          lastSeenNotice = room.notice
-          showToast(room.notice)
-        }
+        val resolvedTeamMode =
+          local.squadConfigOverride?.first ?: SessionTeamMode.fromRaw(room?.teamMode)
+        val resolvedPlayersPerTeam =
+          local.squadConfigOverride?.second
+            ?: FormationPresets.sanitizePlayersPerTeam(
+              room?.playersPerTeam?.toInt() ?: FormationPresets.MAX_PLAYERS_PER_TEAM
+            )
 
         val resolvedPlayers =
           if (mode == PitchMode.REPLAY && sync != null && sync.xs.size == 30 && sync.ys.size == 30) {
@@ -417,9 +430,17 @@ class TacticalViewModel(
           }
 
         val serverCarrier =
-          room?.ballCarrierJerseyId?.takeIf { it in FormationPresets.ALL_JERSEY_IDS }.orEmpty()
+          room?.ballCarrierJerseyId
+            ?.takeIf { FormationPresets.isJerseyActive(it, resolvedTeamMode, resolvedPlayersPerTeam) }
+            .orEmpty()
         val effectiveCarrier =
-          if (mode == PitchMode.REPLAY) "" else (local.carrierOverride ?: serverCarrier)
+          if (mode == PitchMode.REPLAY) {
+            ""
+          } else {
+            (local.carrierOverride ?: serverCarrier)
+              .takeIf { it.isBlank() || FormationPresets.isJerseyActive(it, resolvedTeamMode, resolvedPlayersPerTeam) }
+              .orEmpty()
+          }
 
         val resolvedBallX =
           if (mode == PitchMode.REPLAY && sync != null) sync.ballX else (room?.ballX ?: 0.5)
@@ -429,10 +450,6 @@ class TacticalViewModel(
         val effectiveReplayLen =
           if (local.isCoach && localRecLen > 0) localRecLen
           else (room?.replayCount?.toInt() ?: 0)
-
-        if (room != null && room.memberUids.isNotEmpty()) {
-          latestMemberUids = room.memberUids
-        }
 
         val resolvedArrows = local.localArrows ?: (room?.arrows ?: emptyList())
 
@@ -446,6 +463,8 @@ class TacticalViewModel(
           formation = FormationType.fromRaw(room?.formation),
           fieldZone = FieldZone.fromRaw(room?.fieldZone),
           lineoutSize = LineoutSize.fromRaw(room?.lineoutSize),
+          teamMode = resolvedTeamMode,
+          playersPerTeam = resolvedPlayersPerTeam,
           recording = room?.recording ?: false,
           ballX = resolvedBallX,
           ballY = resolvedBallY,
@@ -498,6 +517,49 @@ class TacticalViewModel(
       }
     }
 
+    // Side-effect-free room notice, member list, and jersey ownership sync
+    viewModelScope.launch {
+      combine(activeSession, firestoreRoomFlow, firestorePlayersFlow) { session, room, players ->
+        Triple(session, room, players)
+      }.collect { (session, room, players) ->
+        if (session == null || session.second != ConnectionBackend.FIREBASE_CLOUD || room == null) {
+          return@collect
+        }
+        if (room.memberUids.isNotEmpty()) {
+          latestMemberUids = room.memberUids
+        }
+        if (room.notice.isNotBlank() && room.notice != lastSeenNotice) {
+          lastSeenNotice = room.notice
+          showToast(room.notice)
+        }
+        val playersMap = players.associateBy { it.jerseyId }
+        val teamMode = SessionTeamMode.fromRaw(room.teamMode)
+        val playersPerTeam = FormationPresets.sanitizePlayersPerTeam(room.playersPerTeam.toInt())
+        val currentJersey = myJerseyState.value
+        if (currentJersey != FormationPresets.OBSERVER_JERSEY) {
+          if (!FormationPresets.isJerseyActive(currentJersey, teamMode, playersPerTeam)) {
+            myJerseyState.value = FormationPresets.OBSERVER_JERSEY
+            forceResetStick()
+            localPlayerOverride.value = null
+            showToast("Your jersey is hidden for this session (${teamMode.shortLabel}, $playersPerTeam per side)")
+            viewModelScope.launch {
+              repository.releaseJerseyOnLeave(session.first, currentJersey)
+            }
+          } else if (playersMap.isNotEmpty()) {
+            val currentOwnedDoc = playersMap[currentJersey]
+            if (currentOwnedDoc != null && currentOwnedDoc.ownerUid != currentUserId) {
+              val ownedOnServer = playersMap.values.firstOrNull {
+                it.ownerUid == currentUserId &&
+                  FormationPresets.isJerseyActive(it.jerseyId, teamMode, playersPerTeam)
+              }?.jerseyId
+              myJerseyState.value = ownedOnServer ?: FormationPresets.OBSERVER_JERSEY
+              forceResetStick()
+            }
+          }
+        }
+      }
+    }
+
     // Observe real-time Firestore squad voice streams whenever user is inside a cloud room
     viewModelScope.launch {
       activeSession
@@ -523,7 +585,7 @@ class TacticalViewModel(
               .map { stream ->
                 val namePart = stream.speakerName.ifBlank {
                   if (stream.jerseyId != FormationPresets.OBSERVER_JERSEY && stream.jerseyId.length >= 2) {
-                    val team = if (stream.jerseyId.startsWith("H")) "Green" else "Red"
+                    val team = FormationPresets.teamLabelForJersey(stream.jerseyId)
                     "$team #${stream.jerseyId.drop(1)}"
                   } else {
                     "Coach"
@@ -567,6 +629,7 @@ class TacticalViewModel(
 
   fun enterRoom(overridePin: String? = null) {
     val current = _lobbyState.value
+    if (current.isJoining) return
     val rawPin = overridePin ?: current.pinInput
     val pin = FormationPresets.sanitizePin(rawPin)
     if (pin.isEmpty()) {
@@ -608,6 +671,7 @@ class TacticalViewModel(
           localReplayLength.value = 0
           localPlayerOverride.value = null
           localBallCarrierOverride.value = null
+          localSquadConfigOverride.value = null
           lastSeenNotice = ""
           isCoachState.value = joined.isCoach
           myJerseyState.value = joined.claimedJerseyId
@@ -636,6 +700,7 @@ class TacticalViewModel(
     localPlayerOverride.value = null
     localBallCarrierOverride.value = null
     localArrowsOverride.value = null
+    localSquadConfigOverride.value = null
     arrowDrawModeState.value = false
     arrowAnchorJerseyState.value = null
     ballTapModeState.value = false
@@ -742,7 +807,7 @@ class TacticalViewModel(
       if (state.backend == ConnectionBackend.FIREBASE_CLOUD) {
         val speakerName =
           _lobbyState.value.playerNameInput.ifBlank { initialDisplayName.substringBefore(" ") }
-        val seq = ++voiceSeq
+        val seq = voiceSeq.incrementAndGet()
         viewModelScope.launch {
           repository.publishVoiceChunk(
             roomPin = state.roomPin,
@@ -790,11 +855,13 @@ class TacticalViewModel(
     if (!state.isCoach || !arrowDrawModeState.value || state.mode == PitchMode.REPLAY) return
 
     val currentAnchor = arrowAnchorJerseyState.value
-    if (tappedJerseyId != null) {
+    if (tappedJerseyId != null &&
+      FormationPresets.isJerseyActive(tappedJerseyId, state.teamMode, state.playersPerTeam)
+    ) {
       if (currentAnchor == null) {
         arrowAnchorJerseyState.value = tappedJerseyId
         val label =
-          "${if (tappedJerseyId.startsWith("H")) "Green" else "Red"} #${tappedJerseyId.drop(1)}"
+          "${FormationPresets.teamLabelForJersey(tappedJerseyId)} #${tappedJerseyId.drop(1)}"
         showToast("$label selected — tap destination on field")
         return
       } else if (currentAnchor == tappedJerseyId) {
@@ -803,12 +870,16 @@ class TacticalViewModel(
       }
     }
 
+    val activePlayers =
+      state.players.filterKeys {
+        FormationPresets.isJerseyActive(it, state.teamMode, state.playersPerTeam)
+      }
     val anchorId = currentAnchor
     val originPlayer =
       if (anchorId != null) {
-        state.players[anchorId]
+        activePlayers[anchorId]
       } else {
-        FormationPresets.findNearestPlayer(state.players, nx, ny)
+        FormationPresets.findNearestPlayer(activePlayers, nx, ny)
       } ?: return
 
     arrowAnchorJerseyState.value = null
@@ -934,7 +1005,7 @@ class TacticalViewModel(
   fun passBallToPlayer(targetJerseyId: String) {
     val state = pitchUiState.value
     if (!state.inRoom || state.mode == PitchMode.REPLAY) return
-    if (targetJerseyId !in FormationPresets.ALL_JERSEY_IDS) return
+    if (!FormationPresets.isJerseyActive(targetJerseyId, state.teamMode, state.playersPerTeam)) return
     val isCurrentCarrier =
       state.myJerseyId != FormationPresets.OBSERVER_JERSEY &&
         state.myJerseyId == state.ballCarrierJerseyId
@@ -964,7 +1035,7 @@ class TacticalViewModel(
   }
 
   fun onBlockedBallTap(carrierJerseyId: String) {
-    val team = if (carrierJerseyId.startsWith("H")) "Green" else "Red"
+    val team = FormationPresets.teamLabelForJersey(carrierJerseyId)
     showToast("$team #${carrierJerseyId.drop(1)} currently has the ball")
   }
 
@@ -1262,6 +1333,7 @@ class TacticalViewModel(
     if (localReplayBuffer.isEmpty()) return
     if (state.replayPlaying) {
       stopReplayLoop()
+      val frame = localReplayBuffer.getOrNull(state.replayIndex.coerceIn(0, localReplayBuffer.lastIndex)) ?: return
       val idx = state.replayIndex.coerceIn(0, localReplayBuffer.lastIndex)
       viewModelScope.launch {
         repository.pushReplayFrame(
@@ -1269,12 +1341,12 @@ class TacticalViewModel(
           frameIndex = idx,
           totalFrames = localReplayBuffer.size,
           playing = false,
-          frame = localReplayBuffer[idx],
+          frame = frame,
         )
       }
     } else {
       val startIdx =
-        if (state.replayIndex >= localReplayBuffer.lastIndex) 0 else state.replayIndex
+        if (state.replayIndex >= localReplayBuffer.lastIndex) 0 else state.replayIndex.coerceAtLeast(0)
       startReplayPlaybackLoop(state.roomPin, startIdx)
     }
   }
@@ -1290,7 +1362,7 @@ class TacticalViewModel(
     stopRecordingLoop()
     stopReplayLoop()
     val idx = frame.coerceIn(0, localReplayBuffer.lastIndex)
-    val target = localReplayBuffer[idx]
+    val target = localReplayBuffer.getOrNull(idx) ?: return
     viewModelScope.launch {
       repository.pushReplayFrame(
         roomPin = state.roomPin,
@@ -1299,6 +1371,35 @@ class TacticalViewModel(
         playing = false,
         frame = target,
       )
+    }
+  }
+
+  fun setSessionSquadConfig(teamMode: SessionTeamMode, playersPerTeam: Int) {
+    val state = pitchUiState.value
+    if (!state.isCoach || !state.inRoom) return
+    val safeCount = FormationPresets.sanitizePlayersPerTeam(playersPerTeam)
+    arrowAnchorJerseyState.value = null
+    if (state.backend == ConnectionBackend.CUSTOM_WEBSOCKET) {
+      localSquadConfigOverride.value = teamMode to safeCount
+      showToast(
+        if (teamMode == SessionTeamMode.ONE_TEAM) "1 Team Only • $safeCount Light Blue players"
+        else "2 Teams • ${safeCount}v${safeCount}"
+      )
+      return
+    }
+    localSquadConfigOverride.value = teamMode to safeCount
+    viewModelScope.launch {
+      repository
+        .setSessionSquadConfig(
+          roomPin = state.roomPin,
+          teamMode = teamMode,
+          playersPerTeam = safeCount,
+          currentBallCarrierJerseyId = state.ballCarrierJerseyId,
+        )
+        .also { localSquadConfigOverride.value = null }
+        .onFailure { err ->
+          showToast(err.message ?: "Unable to update team setup")
+        }
     }
   }
 
@@ -1393,21 +1494,23 @@ class TacticalViewModel(
 
   private fun startReplayPlaybackLoop(pin: String, startIndex: Int) {
     replayPlaybackJob?.cancel()
+    val snapshot = localReplayBuffer.toList()
+    if (snapshot.isEmpty()) return
     replayPlaybackJob =
       viewModelScope.launch {
-        var idx = startIndex
-        while (idx <= localReplayBuffer.lastIndex) {
-          val frame = localReplayBuffer[idx]
-          val isLast = idx >= localReplayBuffer.lastIndex
+        var idx = startIndex.coerceIn(0, snapshot.lastIndex)
+        while (idx <= snapshot.lastIndex) {
+          val frame = snapshot.getOrNull(idx) ?: break
+          val isLast = idx >= snapshot.lastIndex
           repository.pushReplayFrame(
             roomPin = pin,
             frameIndex = idx,
-            totalFrames = localReplayBuffer.size,
+            totalFrames = snapshot.size,
             playing = !isLast,
             frame = frame,
           )
           if (isLast) break
-          idx = (idx + 3).coerceAtMost(localReplayBuffer.lastIndex)
+          idx = (idx + 3).coerceAtMost(snapshot.lastIndex)
           delay(100L)
         }
       }

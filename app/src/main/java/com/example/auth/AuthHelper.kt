@@ -75,7 +75,7 @@ internal fun FirebaseAuth.authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
 
 fun attemptAutoSignIn(
   context: Context,
-  credentialManager: CredentialManager,
+  credentialManager: CredentialManager?,
   onAuthSuccess: () -> Unit,
   onUnauthenticated: () -> Unit,
   scope: CoroutineScope,
@@ -84,8 +84,21 @@ fun attemptAutoSignIn(
     onAuthSuccess()
     return null
   }
+  if (credentialManager == null) {
+    onUnauthenticated()
+    return null
+  }
   val activity = context.findActivity()
   if (activity == null) {
+    onUnauthenticated()
+    return null
+  }
+  val gmsAvailable =
+    runCatching {
+      GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(activity) ==
+        ConnectionResult.SUCCESS
+    }.getOrDefault(false)
+  if (!gmsAvailable) {
     onUnauthenticated()
     return null
   }
@@ -117,7 +130,7 @@ fun attemptAutoSignIn(
       }
     } catch (e: CancellationException) {
       throw e
-    } catch (_: Exception) {
+    } catch (_: Throwable) {
       onUnauthenticated()
     }
   }
@@ -134,7 +147,7 @@ fun GoogleSignInButton(
 ) {
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
-  val credentialManager = remember(context) { CredentialManager.create(context) }
+  val credentialManager = remember(context) { runCatching { CredentialManager.create(context) }.getOrNull() }
   var isLoading by remember { mutableStateOf(false) }
 
   Button(
@@ -195,12 +208,16 @@ fun GoogleSignInButton(
 
 fun onGoogleSignInClicked(
   context: Context,
-  credentialManager: CredentialManager,
+  credentialManager: CredentialManager?,
   onAuthSuccess: () -> Unit,
   onAuthError: (String) -> Unit,
   scope: CoroutineScope,
   onAuthCancelled: () -> Unit = {},
 ) {
+  if (credentialManager == null) {
+    onAuthError(context.getString(R.string.auth_play_services_unavailable))
+    return
+  }
   val clientId =
     try {
       context.getString(R.string.default_web_client_id)
@@ -213,9 +230,13 @@ fun onGoogleSignInClicked(
     onAuthError("Unable to launch Google Sign-In without an Activity context")
     return
   }
-  val gmsStatus = GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(activity)
+  val gmsStatus =
+    runCatching { GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(activity) }
+      .getOrDefault(ConnectionResult.SERVICE_MISSING)
   if (gmsStatus != ConnectionResult.SUCCESS) {
-    val reason = GoogleApiAvailability.getInstance().getErrorString(gmsStatus)
+    val reason =
+      runCatching { GoogleApiAvailability.getInstance().getErrorString(gmsStatus) }
+        .getOrDefault("Unavailable")
     Log.w("Auth", "Google Play Services unavailable: status=$gmsStatus ($reason)")
     onAuthError("${context.getString(R.string.auth_play_services_unavailable)} ($reason)")
     return
@@ -240,7 +261,7 @@ fun onGoogleSignInClicked(
       onAuthError(context.getString(R.string.auth_no_account_error))
     } catch (e: CancellationException) {
       throw e
-    } catch (e: Exception) {
+    } catch (e: Throwable) {
       Log.e("Auth", "Google Sign-In failed", e)
       val detail = e.localizedMessage?.takeIf { it.isNotBlank() }
       onAuthError(detail ?: "Sign in failed (${e::class.java.simpleName})")
@@ -249,7 +270,7 @@ fun onGoogleSignInClicked(
 }
 
 fun signOut(
-  credentialManager: CredentialManager,
+  credentialManager: CredentialManager?,
   scope: CoroutineScope,
   beforeSignOut: suspend () -> Unit = {},
   onSignOutComplete: () -> Unit = {},
@@ -262,11 +283,11 @@ fun signOut(
         Log.w("Auth", "Cleanup before sign-out failed: ${e.message}")
       }
       try {
-        credentialManager.clearCredentialState(ClearCredentialStateRequest())
-      } catch (e: Exception) {
+        credentialManager?.clearCredentialState(ClearCredentialStateRequest())
+      } catch (e: Throwable) {
         Log.w("Auth", "Failed to clear credential state: ${e.message}")
       } finally {
-        Firebase.auth.signOut()
+        runCatching { Firebase.auth.signOut() }
         onSignOutComplete()
       }
     }
@@ -274,7 +295,7 @@ fun signOut(
 }
 
 fun deleteAccount(
-  credentialManager: CredentialManager,
+  credentialManager: CredentialManager?,
   scope: CoroutineScope,
   beforeDelete: suspend () -> Unit = {},
   onSuccess: () -> Unit = {},
@@ -291,11 +312,11 @@ fun deleteAccount(
         }
         user.delete().await()
         try {
-          credentialManager.clearCredentialState(ClearCredentialStateRequest())
-        } catch (e: Exception) {
+          credentialManager?.clearCredentialState(ClearCredentialStateRequest())
+        } catch (e: Throwable) {
           Log.w("Auth", "Failed clearing credential state after account deletion: ${e.message}")
         }
-        Firebase.auth.signOut()
+        runCatching { Firebase.auth.signOut() }
         onSuccess()
       } catch (_: FirebaseAuthRecentLoginRequiredException) {
         onError("For security, please Sign Out and Sign In again, then tap Delete Account immediately.")

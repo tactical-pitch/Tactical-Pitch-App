@@ -64,6 +64,8 @@ service cloud.firestore {
              data.formation in ['KICKOFF', 'SCRUM', 'CENTER_SCRUM', 'LEFT_SCRUM', 'RIGHT_SCRUM', 'LINEOUT', 'LEFT_LINEOUT', 'RIGHT_LINEOUT'] &&
              (!('fieldZone' in data) || data.fieldZone in ['OWN_22', 'OWN_10', 'HALFWAY', 'OPP_10', 'OPP_22']) &&
              (!('lineoutSize' in data) || data.lineoutSize in ['THREE_MAN', 'FOUR_MAN', 'FIVE_MAN', 'SIX_MAN', 'SEVEN_MAN']) &&
+             (!('teamMode' in data) || data.teamMode in ['TWO_TEAMS', 'ONE_TEAM']) &&
+             (!('playersPerTeam' in data) || (data.playersPerTeam is int && data.playersPerTeam >= 1 && data.playersPerTeam <= 15)) &&
              data.recording is bool &&
              isValidCoordX(data.ballX) &&
              isValidCoordY(data.ballY) &&
@@ -134,7 +136,8 @@ service cloud.firestore {
                        ]) &&
                        incoming().keys().hasOnly([
                          'pin', 'createdByUid', 'coachUids', 'memberUids', 'coachPasscode',
-                         'mode', 'formation', 'fieldZone', 'lineoutSize', 'recording', 'ballX', 'ballY', 'ballCarrierJerseyId', 'arrows',
+                         'mode', 'formation', 'fieldZone', 'lineoutSize', 'teamMode', 'playersPerTeam',
+                         'recording', 'ballX', 'ballY', 'ballCarrierJerseyId', 'arrows',
                          'replayCount', 'replayIndex', 'replayPlaying', 'notice', 'createdAt', 'updatedAt'
                        ]) &&
                        isValidRoom(incoming()) &&
@@ -174,11 +177,12 @@ service cloud.firestore {
                            existing().mode == 'LIVE' &&
                            incoming().diff(existing()).affectedKeys().hasOnly(['ballX', 'ballY', 'ballCarrierJerseyId', 'updatedAt'])
                          ) ||
-                         // Action 4: Coach updates room mode, formation, recording, replay, ball, arrows, or notice
+                         // Action 4: Coach updates room mode, formation, squad config, recording, replay, ball, arrows, or notice
                          (
                            request.auth.uid in existing().coachUids &&
                            incoming().diff(existing()).affectedKeys().hasOnly([
-                             'mode', 'formation', 'fieldZone', 'lineoutSize', 'recording', 'ballX', 'ballY', 'ballCarrierJerseyId', 'arrows',
+                             'mode', 'formation', 'fieldZone', 'lineoutSize', 'teamMode', 'playersPerTeam',
+                             'recording', 'ballX', 'ballY', 'ballCarrierJerseyId', 'arrows',
                              'replayCount', 'replayIndex', 'replayPlaying', 'notice', 'updatedAt'
                            ])
                          )

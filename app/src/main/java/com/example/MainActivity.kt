@@ -69,7 +69,8 @@ fun AppNavigation() {
 private fun AuthenticatedTacticalShell(user: FirebaseUser) {
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
-  val credentialManager = remember(context) { CredentialManager.create(context) }
+  val credentialManager =
+    remember(context) { runCatching { CredentialManager.create(context) }.getOrNull() }
 
   val viewModel: TacticalViewModel =
     viewModel(
@@ -144,6 +145,7 @@ private fun AuthenticatedTacticalShell(user: FirebaseUser) {
       onToggleReplayPlay = viewModel::toggleReplayPlay,
       onScrubReplay = viewModel::scrubReplay,
       onSetFormation = viewModel::setFormation,
+      onSetSessionSquadConfig = viewModel::setSessionSquadConfig,
       onSetMicEnabled = viewModel::setMicEnabled,
       onToggleSoundEnabled = viewModel::toggleSoundEnabled,
       onMicPermissionDenied = viewModel::notifyMicPermissionDenied,

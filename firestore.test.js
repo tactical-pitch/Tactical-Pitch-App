@@ -35,6 +35,8 @@ function buildRoomPayload(creatorUid, coachUids = [creatorUid], memberUids = [cr
     formation: "KICKOFF",
     fieldZone: "HALFWAY",
     lineoutSize: "SEVEN_MAN",
+    teamMode: "TWO_TEAMS",
+    playersPerTeam: 15,
     recording: false,
     ballX: 0.5,
     ballY: 0.5,
@@ -329,6 +331,33 @@ test("Player B cannot hijack Player A jersey, and outsider cannot read subcollec
     coachDb.collection("rooms").doc(ROOM_PIN).update({
       formation: "LEFT_LINEOUT",
       lineoutSize: "TWO_MAN",
+      updatedAt: nowTs(),
+    })
+  );
+  await assertSucceeds(
+    coachDb.collection("rooms").doc(ROOM_PIN).update({
+      teamMode: "ONE_TEAM",
+      playersPerTeam: 10,
+      notice: "1 Team • 10 players",
+      updatedAt: nowTs(),
+    })
+  );
+  await assertFails(
+    coachDb.collection("rooms").doc(ROOM_PIN).update({
+      teamMode: "THREE_TEAMS",
+      updatedAt: nowTs(),
+    })
+  );
+  await assertFails(
+    coachDb.collection("rooms").doc(ROOM_PIN).update({
+      playersPerTeam: 16,
+      updatedAt: nowTs(),
+    })
+  );
+  await assertFails(
+    playerADb.collection("rooms").doc(ROOM_PIN).update({
+      teamMode: "ONE_TEAM",
+      playersPerTeam: 7,
       updatedAt: nowTs(),
     })
   );

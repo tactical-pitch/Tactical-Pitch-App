@@ -27,6 +27,8 @@ import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
@@ -35,18 +37,20 @@ import androidx.compose.ui.unit.sp
 import com.example.model.FormationPresets
 import com.example.model.PitchMode
 import com.example.model.RoomPlayer
+import com.example.model.SessionTeamMode
 import com.example.model.TacticalArrow
 import com.example.ui.theme.ActiveTeammateGold
 import com.example.ui.theme.AwayJerseyRed
-import com.example.ui.theme.HomeJerseyGreen
+import com.example.ui.theme.ErrorCoral
+import com.example.ui.theme.HomeJerseyLightBlue
 import com.example.ui.theme.Navy950
 import com.example.ui.theme.PureWhite
-import com.example.ui.theme.SelfHighlightCyan
-import com.example.ui.theme.SkyBlueLight
+import com.example.ui.theme.SelfHighlightRing
 import com.example.ui.theme.SkyBluePrimary
 import com.example.ui.theme.TurfDark
 import com.example.ui.theme.TurfDarkStripe
 import com.example.ui.theme.TurfLightStripe
+import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.exp
@@ -71,6 +75,8 @@ fun RugbyPitchCanvas(
   isCoach: Boolean,
   mode: PitchMode,
   ballTapMode: Boolean,
+  teamMode: SessionTeamMode = SessionTeamMode.TWO_TEAMS,
+  playersPerTeam: Int = FormationPresets.MAX_PLAYERS_PER_TEAM,
   arrows: List<TacticalArrow> = emptyList(),
   arrowDrawMode: Boolean = false,
   arrowAnchorJerseyId: String? = null,
@@ -84,6 +90,10 @@ fun RugbyPitchCanvas(
   modifier: Modifier = Modifier,
 ) {
   val textMeasurer = rememberTextMeasurer()
+  val fieldDashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(12f, 12f), 0f) }
+  val previewDashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(16f, 10f), 0f) }
+  val numberLayoutCache = remember { mutableMapOf<String, TextLayoutResult>() }
+  var cachedNumSpValue by remember { mutableStateOf(-1) }
 
   val latestPlayers by rememberUpdatedState(players)
   val latestBallX by rememberUpdatedState(ballX)
@@ -93,6 +103,8 @@ fun RugbyPitchCanvas(
   val latestIsCoach by rememberUpdatedState(isCoach)
   val latestMode by rememberUpdatedState(mode)
   val latestBallTapMode by rememberUpdatedState(ballTapMode)
+  val latestTeamMode by rememberUpdatedState(teamMode)
+  val latestPlayersPerTeam by rememberUpdatedState(playersPerTeam)
   val latestArrows by rememberUpdatedState(arrows)
   val latestArrowDrawMode by rememberUpdatedState(arrowDrawMode)
   val latestArrowAnchorId by rememberUpdatedState(arrowAnchorJerseyId)
@@ -104,7 +116,7 @@ fun RugbyPitchCanvas(
   val latestOnCoachArrowTap by rememberUpdatedState(onCoachArrowTap)
   val latestOnCreateCustomArrow by rememberUpdatedState(onCreateCustomArrow)
 
-  // Interpolated render state for smooth 60fps rendering
+  // Interpolated render state for smooth rendering (only triggers redraws when positions actually change)
   val renderPositions = remember { mutableStateMapOf<String, Pair<Double, Double>>() }
   var renderBall by remember { mutableStateOf(ballX to ballY) }
   var frameTrigger by remember { mutableLongStateOf(0L) }
@@ -129,20 +141,28 @@ fun RugbyPitchCanvas(
         val ballPassSmooth = 1.0 - exp(-16.0 * dt)
 
         val currentPlayers = latestPlayers
+        val currentTeamMode = latestTeamMode
+        val currentPlayersPerTeam = latestPlayersPerTeam
         val ov = latestLocalOverride
         val dragging = activeDrag
         val dragPos = localCoachDragPos
+        var didChange = frameTrigger == 0L
 
-        for ((id, p) in currentPlayers) {
+        for (id in FormationPresets.ALL_JERSEY_IDS) {
+          if (!FormationPresets.isJerseyActive(id, currentTeamMode, currentPlayersPerTeam)) {
+            if (renderPositions.remove(id) != null) didChange = true
+            continue
+          }
+          val p = currentPlayers[id] ?: continue
           val isCoachDragging = dragging is DragTarget.Player && dragging.jerseyId == id && dragPos != null
           val isLocalOv = ov != null && ov.first == id
           val targetX: Double
           val targetY: Double
-          if (isCoachDragging && dragPos != null) {
-            targetX = dragPos.first
+          if (isCoachDragging) {
+            targetX = dragPos!!.first
             targetY = dragPos.second
-          } else if (isLocalOv && ov != null) {
-            targetX = ov.second
+          } else if (isLocalOv) {
+            targetX = ov!!.second
             targetY = ov.third
           } else {
             targetX = p.x
@@ -152,59 +172,77 @@ fun RugbyPitchCanvas(
           val prev = renderPositions[id]
           if (prev == null) {
             renderPositions[id] = targetX to targetY
+            didChange = true
           } else {
             val dist = hypot(targetX - prev.first, targetY - prev.second)
-            if (isCoachDragging || dist > 0.38) {
-              renderPositions[id] = targetX to targetY
+            val nextX: Double
+            val nextY: Double
+            if (isCoachDragging || dist > 0.38 || dist <= 0.00025) {
+              nextX = targetX
+              nextY = targetY
             } else {
               val alpha = if (isLocalOv) localSmooth else remoteSmooth
-              renderPositions[id] =
-                (prev.first + (targetX - prev.first) * alpha) to
-                  (prev.second + (targetY - prev.second) * alpha)
+              nextX = prev.first + (targetX - prev.first) * alpha
+              nextY = prev.second + (targetY - prev.second) * alpha
+            }
+            if (abs(nextX - prev.first) > 0.00002 || abs(nextY - prev.second) > 0.00002) {
+              renderPositions[id] = nextX to nextY
+              didChange = true
             }
           }
         }
 
         val carrierId = latestBallCarrierId
         val carrierPos =
-          if (latestMode != PitchMode.REPLAY && carrierId.isNotBlank()) {
+          if (
+            latestMode != PitchMode.REPLAY &&
+              carrierId.isNotBlank() &&
+              FormationPresets.isJerseyActive(carrierId, currentTeamMode, currentPlayersPerTeam)
+          ) {
             renderPositions[carrierId]
           } else {
             null
           }
-        if (dragging is DragTarget.Ball && dragPos != null) {
-          renderBall = dragPos
-        } else if (carrierPos != null) {
-          val targetBall =
-            FormationPresets.carriedBallOffset(carrierId, carrierPos.first, carrierPos.second)
-          val passDist = hypot(targetBall.first - renderBall.first, targetBall.second - renderBall.second)
-          renderBall =
+        val nextBall: Pair<Double, Double> =
+          if (dragging is DragTarget.Ball && dragPos != null) {
+            dragPos
+          } else if (carrierPos != null) {
+            val targetBall =
+              FormationPresets.carriedBallOffset(carrierId, carrierPos.first, carrierPos.second)
+            val passDist = hypot(targetBall.first - renderBall.first, targetBall.second - renderBall.second)
             if (passDist <= 0.028) {
               targetBall
             } else {
               (renderBall.first + (targetBall.first - renderBall.first) * ballPassSmooth) to
                 (renderBall.second + (targetBall.second - renderBall.second) * ballPassSmooth)
             }
-        } else {
-          val targetBx = latestBallX
-          val targetBy = latestBallY
-          val ballDist = hypot(targetBx - renderBall.first, targetBy - renderBall.second)
-          renderBall =
-            if (ballDist > 0.45) {
+          } else {
+            val targetBx = latestBallX
+            val targetBy = latestBallY
+            val ballDist = hypot(targetBx - renderBall.first, targetBy - renderBall.second)
+            if (ballDist > 0.45 || ballDist <= 0.00025) {
               targetBx to targetBy
             } else {
               (renderBall.first + (targetBx - renderBall.first) * ballPassSmooth) to
                 (renderBall.second + (targetBy - renderBall.second) * ballPassSmooth)
             }
+          }
+
+        if (abs(nextBall.first - renderBall.first) > 0.00002 || abs(nextBall.second - renderBall.second) > 0.00002) {
+          renderBall = nextBall
+          didChange = true
         }
 
-        frameTrigger++
+        if (didChange) {
+          frameTrigger++
+        }
       }
     }
   }
 
   fun offsetToPitch(pos: Offset): Pair<Double, Double> {
     val rect = pitchRect
+    if (rect.width <= 1f || rect.height <= 1f) return 0.5 to 0.5
     val nx = FormationPresets.clampX(((pos.x - rect.left) / rect.width).toDouble())
     val ny = FormationPresets.clampY(((pos.y - rect.top) / rect.height).toDouble())
     return nx to ny
@@ -212,10 +250,12 @@ fun RugbyPitchCanvas(
 
   fun findTappedPlayer(pos: Offset): String? {
     val rect = pitchRect
+    if (rect.width <= 1f || rect.height <= 1f) return null
     val radiusPx = maxOf(18f, min(rect.width, rect.height) * 0.042f) * 1.85f
     var bestId: String? = null
     var bestDist = radiusPx
     for ((id, rp) in renderPositions) {
+      if (!FormationPresets.isJerseyActive(id, latestTeamMode, latestPlayersPerTeam)) continue
       val px = rect.left + rp.first.toFloat() * rect.width
       val py = rect.top + rp.second.toFloat() * rect.height
       val d = hypot(pos.x - px, pos.y - py)
@@ -231,6 +271,25 @@ fun RugbyPitchCanvas(
     modifier =
       modifier
         .fillMaxSize()
+        .onSizeChanged { canvasSize ->
+          val w = canvasSize.width.toFloat()
+          val h = canvasSize.height.toFloat()
+          if (w > 1f && h > 1f) {
+            val aspect = 1f / 1.65f
+            var pw = w
+            var ph = pw / aspect
+            if (ph > h) {
+              ph = h
+              pw = ph * aspect
+            }
+            val ox = (w - pw) / 2f
+            val oy = (h - ph) / 2f
+            val newRect = Rect(ox, oy, ox + pw, oy + ph)
+            if (newRect != pitchRect) {
+              pitchRect = newRect
+            }
+          }
+        }
         .pointerInput(Unit) {
           detectTapGestures { offset ->
             if (latestMode == PitchMode.REPLAY) return@detectTapGestures
@@ -304,6 +363,7 @@ fun RugbyPitchCanvas(
               }
 
               for ((id, pos) in renderPositions) {
+                if (!FormationPresets.isJerseyActive(id, latestTeamMode, latestPlayersPerTeam)) continue
                 val px = rect.left + pos.first.toFloat() * rect.width
                 val py = rect.top + pos.second.toFloat() * rect.height
                 if (hypot(startOffset.x - px, startOffset.y - py) <= radiusPx * 1.45f) {
@@ -381,11 +441,12 @@ fun RugbyPitchCanvas(
           )
         }
   ) {
-    // Consume frameTrigger so Compose redraws smoothly each animation frame
+    // Consume frameTrigger so Compose redraws when smoothed positions change
     if (frameTrigger == Long.MIN_VALUE) return@Canvas
 
     // Surround apron
     drawRect(color = TurfDark, size = size)
+    if (size.width <= 1f || size.height <= 1f) return@Canvas
 
     // Aspect-ratio-preserving 1:1.65 vertical (Top-to-Bottom) rugby field box
     val aspect = 1f / 1.65f
@@ -395,9 +456,9 @@ fun RugbyPitchCanvas(
       ph = size.height
       pw = ph * aspect
     }
+    if (pw <= 1f || ph <= 1f) return@Canvas
     val ox = (size.width - pw) / 2f
     val oy = (size.height - ph) / 2f
-    pitchRect = Rect(ox, oy, ox + pw, oy + ph)
 
     // Mowed turf horizontal stripes (Top to Bottom)
     drawRect(color = TurfLightStripe, topLeft = Offset(ox, oy), size = Size(pw, ph))
@@ -412,7 +473,6 @@ fun RugbyPitchCanvas(
 
     val lineColor = Color.White.copy(alpha = 0.85f)
     val lineStroke = (min(pw, ph) * 0.0045f).coerceIn(1.5f, 3.5f)
-    val dashEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 12f), 0f)
 
     // Outer perimeter (Touchlines on Left/Right, Dead-ball lines on Top/Bottom)
     val leftX = ox + pw * 0.05f
@@ -441,7 +501,7 @@ fun RugbyPitchCanvas(
         start = Offset(leftX, oy + ly * ph),
         end = Offset(rightX, oy + ly * ph),
         strokeWidth = lineStroke,
-        pathEffect = dashEffect,
+        pathEffect = fieldDashEffect,
       )
     }
 
@@ -452,7 +512,7 @@ fun RugbyPitchCanvas(
         start = Offset(ox + lx * pw, oy + ph * 0.10f),
         end = Offset(ox + lx * pw, oy + ph * 0.90f),
         strokeWidth = lineStroke,
-        pathEffect = dashEffect,
+        pathEffect = fieldDashEffect,
       )
     }
 
@@ -464,7 +524,12 @@ fun RugbyPitchCanvas(
     }
 
     val radius = maxOf(14f, min(pw, ph) * 0.033f)
-    val numSp = (radius * 0.52f).coerceIn(8f, 16f).roundToInt().sp
+    val numSpInt = (radius * 0.52f).coerceIn(8f, 16f).roundToInt()
+    if (cachedNumSpValue != numSpInt) {
+      numberLayoutCache.clear()
+      cachedNumSpValue = numSpInt
+    }
+    val numSp = numSpInt.sp
     val nameSp = (radius * 0.36f).coerceIn(7f, 12f).roundToInt().sp
 
     // Coach-drawn tactical running arrows (underneath jersey circles for clean readability)
@@ -476,8 +541,8 @@ fun RugbyPitchCanvas(
       val ey = oy + arrow.endY.toFloat() * ph
       val arrowColor =
         when (arrow.team) {
-          "away" -> ActiveTeammateGold
-          "home" -> SkyBlueLight
+          "away" -> ErrorCoral
+          "home" -> HomeJerseyLightBlue
           else -> SkyBluePrimary
         }
       drawTacticalArrow(
@@ -485,7 +550,7 @@ fun RugbyPitchCanvas(
         end = Offset(ex, ey),
         color = arrowColor,
         strokePx = arrowStrokePx,
-        dashed = false,
+        dashEffect = null,
       )
     }
 
@@ -502,12 +567,16 @@ fun RugbyPitchCanvas(
         end = Offset(ex, ey),
         color = SkyBluePrimary,
         strokePx = arrowStrokePx,
-        dashed = true,
+        dashEffect = previewDashEffect,
       )
     }
 
-    // Draw all 30 players
+    val currentTeamMode = latestTeamMode
+    val currentPlayersPerTeam = latestPlayersPerTeam
+
+    // Draw active session players (1..playersPerTeam for Light Blue, optionally Red)
     for (id in FormationPresets.ALL_JERSEY_IDS) {
+      if (!FormationPresets.isJerseyActive(id, currentTeamMode, currentPlayersPerTeam)) continue
       val p = latestPlayers[id] ?: continue
       val pos = renderPositions[id] ?: (p.x to p.y)
       val px = ox + pos.first.toFloat() * pw
@@ -535,36 +604,52 @@ fun RugbyPitchCanvas(
         )
       }
 
+      val isHome = p.team == "home"
       drawCircle(
-        color = if (p.team == "home") HomeJerseyGreen else AwayJerseyRed,
+        color = if (isHome) HomeJerseyLightBlue else AwayJerseyRed,
         radius = radius,
         center = Offset(px, py),
       )
 
-      val ringColor: Color
-      val ringWidth: Float
       if (id == latestMyJerseyId) {
-        ringColor = SelfHighlightCyan
-        ringWidth = 4.5f
-      } else if (p.isConnected) {
-        ringColor = ActiveTeammateGold
-        ringWidth = 3f
-      } else {
-        ringColor = Color.White.copy(alpha = 0.75f)
-        ringWidth = 1.5f
-      }
-      drawCircle(
-        color = ringColor,
-        radius = radius,
-        center = Offset(px, py),
-        style = Stroke(width = ringWidth),
-      )
-
-      val numLayout =
-        textMeasurer.measure(
-          text = p.number.toString(),
-          style = TextStyle(color = PureWhite, fontSize = numSp, fontWeight = FontWeight.Bold),
+        // Dark contrast halo + crisp white ring so "You" stands out on Light Blue and Red jerseys
+        drawCircle(
+          color = Navy950,
+          radius = radius + 2f,
+          center = Offset(px, py),
+          style = Stroke(width = 3.5f),
         )
+        drawCircle(
+          color = SelfHighlightRing,
+          radius = radius,
+          center = Offset(px, py),
+          style = Stroke(width = 4.5f),
+        )
+      } else if (p.isConnected) {
+        drawCircle(
+          color = ActiveTeammateGold,
+          radius = radius,
+          center = Offset(px, py),
+          style = Stroke(width = 3f),
+        )
+      } else {
+        drawCircle(
+          color = if (isHome) Navy950.copy(alpha = 0.55f) else Color.White.copy(alpha = 0.78f),
+          radius = radius,
+          center = Offset(px, py),
+          style = Stroke(width = 1.6f),
+        )
+      }
+
+      val numColor = if (isHome) Navy950 else PureWhite
+      val cacheKey = "${p.number}_${p.team}"
+      val numLayout =
+        numberLayoutCache.getOrPut(cacheKey) {
+          textMeasurer.measure(
+            text = p.number.toString(),
+            style = TextStyle(color = numColor, fontSize = numSp, fontWeight = FontWeight.Bold),
+          )
+        }
       drawText(
         textLayoutResult = numLayout,
         topLeft = Offset(px - numLayout.size.width / 2f, py - numLayout.size.height / 2f),
@@ -609,7 +694,7 @@ private fun DrawScope.drawTacticalArrow(
   end: Offset,
   color: Color,
   strokePx: Float,
-  dashed: Boolean,
+  dashEffect: PathEffect?,
 ) {
   val dx = end.x - start.x
   val dy = end.y - start.y
@@ -627,8 +712,6 @@ private fun DrawScope.drawTacticalArrow(
       end.y - (headLength * 0.65f) * sin(angle),
     )
 
-  val dash = if (dashed) PathEffect.dashPathEffect(floatArrayOf(16f, 10f), 0f) else null
-
   // Dark Navy contrast casing behind shaft
   drawLine(
     color = Navy950.copy(alpha = 0.78f),
@@ -636,7 +719,7 @@ private fun DrawScope.drawTacticalArrow(
     end = shaftEnd,
     strokeWidth = strokePx + 3.5f,
     cap = StrokeCap.Round,
-    pathEffect = dash,
+    pathEffect = dashEffect,
   )
 
   // Main bright vector shaft
@@ -646,7 +729,7 @@ private fun DrawScope.drawTacticalArrow(
     end = shaftEnd,
     strokeWidth = strokePx,
     cap = StrokeCap.Round,
-    pathEffect = dash,
+    pathEffect = dashEffect,
   )
 
   val wing1 =

@@ -65,7 +65,7 @@ import com.example.ui.theme.SkyBluePrimary
 fun AuthScreen(onAuthSuccess: () -> Unit) {
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
-  val credentialManager = remember(context) { CredentialManager.create(context) }
+  val credentialManager = remember(context) { runCatching { CredentialManager.create(context) }.getOrNull() }
   var errorMessage by remember { mutableStateOf<String?>(null) }
   var isSigningIn by remember { mutableStateOf(false) }
   var autoSignInJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }

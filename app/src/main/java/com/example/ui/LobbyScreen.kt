@@ -436,7 +436,8 @@ fun LobbyScreen(
                   zoneName
                 }
               AssistChip(
-                onClick = { onEnterPitch(room.pin) },
+                onClick = { if (!lobbyState.isJoining) onEnterPitch(room.pin) },
+                enabled = !lobbyState.isJoining,
                 label = { Text("PIN ${room.pin} • ${formation.displayName} ($detail)") },
                 colors =
                   AssistChipDefaults.assistChipColors(

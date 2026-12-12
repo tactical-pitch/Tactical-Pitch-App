@@ -6,10 +6,12 @@ import com.example.model.FormationPresets
 import com.example.model.FormationType
 import com.example.model.LineoutSize
 import com.example.model.RoomPlayer
+import com.example.model.SessionTeamMode
 import com.example.model.TacticalArrow
 import kotlin.math.abs
 import kotlin.math.sin
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -196,5 +198,60 @@ class ExampleUnitTest {
     assertEquals(0.96, clean.startY, 0.0001)
     assertEquals("coach", clean.team)
     assertEquals("", clean.jerseyId)
+  }
+
+  @Test
+  fun sessionSquadConfig_filtersActiveJerseysAndFormatsSummaryAndTeamLabels() {
+    assertEquals("Light Blue", FormationPresets.teamLabelForJersey("H10"))
+    assertEquals("Red", FormationPresets.teamLabelForJersey("A10"))
+
+    assertEquals(1, FormationPresets.sanitizePlayersPerTeam(-3))
+    assertEquals(15, FormationPresets.sanitizePlayersPerTeam(22))
+    assertEquals(7, FormationPresets.sanitizePlayersPerTeam(7))
+
+    val sevenAside = FormationPresets.activeJerseyIds(SessionTeamMode.TWO_TEAMS, 7)
+    assertEquals(14, sevenAside.size)
+    assertTrue(FormationPresets.isJerseyActive("H7", SessionTeamMode.TWO_TEAMS, 7))
+    assertTrue(FormationPresets.isJerseyActive("A7", SessionTeamMode.TWO_TEAMS, 7))
+    assertFalse(FormationPresets.isJerseyActive("H8", SessionTeamMode.TWO_TEAMS, 7))
+    assertFalse(FormationPresets.isJerseyActive("A15", SessionTeamMode.TWO_TEAMS, 7))
+
+    val oneTeamTen = FormationPresets.activeJerseyIds(SessionTeamMode.ONE_TEAM, 10)
+    assertEquals(10, oneTeamTen.size)
+    assertTrue(oneTeamTen.all { it.startsWith("H") })
+    assertFalse(FormationPresets.isJerseyActive("A1", SessionTeamMode.ONE_TEAM, 10))
+    assertFalse(FormationPresets.isJerseyActive("H11", SessionTeamMode.ONE_TEAM, 10))
+
+    assertEquals(
+      "Kickoff / Open • Halfway • 7v7",
+      FormationPresets.formatTacticalSetupSummary(
+        FormationType.KICKOFF,
+        FieldZone.HALFWAY,
+        LineoutSize.SEVEN_MAN,
+        SessionTeamMode.TWO_TEAMS,
+        7,
+      ),
+    )
+    assertEquals(
+      "Left Lineout (5-Man) • Opp 22m • 1 Team (10)",
+      FormationPresets.formatTacticalSetupSummary(
+        FormationType.LEFT_LINEOUT,
+        FieldZone.OPP_22,
+        LineoutSize.FIVE_MAN,
+        SessionTeamMode.ONE_TEAM,
+        10,
+      ),
+    )
+  }
+
+  @Test
+  fun stabilityGuards_handleNaNCoordsAndTruncatedAudioSafely() {
+    assertEquals(0.5, FormationPresets.clampX(Double.NaN), 0.0001)
+    assertEquals(0.5, FormationPresets.clampY(Double.POSITIVE_INFINITY), 0.0001)
+    assertEquals(0.5, FormationPresets.clampX(Double.NEGATIVE_INFINITY), 0.0001)
+
+    assertEquals(0, ImaAdpcmCodec.decode(ByteArray(0)).size)
+    assertEquals(0, ImaAdpcmCodec.decode(ByteArray(4)).size)
+    assertEquals(0f, ImaAdpcmCodec.normalizedRms(ShortArray(4), -1), 0.0001f)
   }
 }

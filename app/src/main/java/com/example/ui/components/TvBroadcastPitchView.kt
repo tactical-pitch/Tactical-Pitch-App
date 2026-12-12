@@ -44,9 +44,10 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.model.FormationPresets
 import com.example.model.PitchMode
+import com.example.model.SessionTeamMode
 import com.example.ui.PitchUiState
 import com.example.ui.theme.AwayJerseyRed
-import com.example.ui.theme.HomeJerseyGreen
+import com.example.ui.theme.HomeJerseyLightBlue
 import com.example.ui.theme.Navy600
 import com.example.ui.theme.Navy700
 import com.example.ui.theme.Navy800
@@ -76,6 +77,8 @@ fun TvBroadcastPitchView(
       formation = state.formation,
       zone = state.fieldZone,
       lineoutSize = state.lineoutSize,
+      teamMode = state.teamMode,
+      playersPerTeam = state.playersPerTeam,
     )
 
   Column(
@@ -138,19 +141,21 @@ fun TvBroadcastPitchView(
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-          Box(modifier = Modifier.size(10.dp).clip(CircleShape).background(HomeJerseyGreen))
+          Box(modifier = Modifier.size(10.dp).clip(CircleShape).background(HomeJerseyLightBlue))
           Text(
-            text = "Green",
+            text = "Light Blue",
             style = MaterialTheme.typography.labelMedium,
             color = PureWhite,
           )
-          Spacer(modifier = Modifier.width(6.dp))
-          Box(modifier = Modifier.size(10.dp).clip(CircleShape).background(AwayJerseyRed))
-          Text(
-            text = "Red",
-            style = MaterialTheme.typography.labelMedium,
-            color = PureWhite,
-          )
+          if (state.teamMode == SessionTeamMode.TWO_TEAMS) {
+            Spacer(modifier = Modifier.width(6.dp))
+            Box(modifier = Modifier.size(10.dp).clip(CircleShape).background(AwayJerseyRed))
+            Text(
+              text = "Red",
+              style = MaterialTheme.typography.labelMedium,
+              color = PureWhite,
+            )
+          }
         }
 
         if (!isExternalDisplay && onExitTvMode != null) {
@@ -188,6 +193,8 @@ fun TvBroadcastPitchView(
         isCoach = false,
         mode = state.mode,
         ballTapMode = false,
+        teamMode = state.teamMode,
+        playersPerTeam = state.playersPerTeam,
         arrows = state.arrows,
         localOverride = state.localOverride,
         onBallMoved = { _, _ -> },

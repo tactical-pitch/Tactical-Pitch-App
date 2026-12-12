@@ -11,6 +11,7 @@ import com.example.model.PitchMode
 import com.example.model.ReplayFrame
 import com.example.model.ReplaySyncFrame
 import com.example.model.RoomPlayer
+import com.example.model.SessionTeamMode
 import com.example.model.TacticalArrow
 import com.example.model.TacticalRoom
 import com.example.model.UserRole
@@ -243,6 +244,8 @@ class TacticalRoomRepository(
             "formation" to FormationType.KICKOFF.name,
             "fieldZone" to FieldZone.HALFWAY.name,
             "lineoutSize" to LineoutSize.SEVEN_MAN.name,
+            "teamMode" to SessionTeamMode.TWO_TEAMS.name,
+            "playersPerTeam" to FormationPresets.MAX_PLAYERS_PER_TEAM.toLong(),
             "recording" to false,
             "ballX" to initial.ballX,
             "ballY" to initial.ballY,
@@ -261,7 +264,7 @@ class TacticalRoomRepository(
         val ys = mutableListOf<Double>()
 
         for (jerseyId in FormationPresets.ALL_JERSEY_IDS) {
-          val (px, py) = initial.players.getValue(jerseyId)
+          val (px, py) = initial.players[jerseyId] ?: (0.5 to 0.5)
           xs.add(px)
           ys.add(py)
           val team = if (jerseyId.startsWith("H")) "home" else "away"
@@ -364,13 +367,18 @@ class TacticalRoomRepository(
             }
             existingOwned
           } else {
+            val activeIds =
+              FormationPresets.activeJerseyIds(
+                teamMode = SessionTeamMode.fromRaw(room.teamMode),
+                playersPerTeam = room.playersPerTeam.toInt(),
+              )
             val preferredFree =
-              preferredJerseyId?.let { id ->
+              preferredJerseyId?.takeIf { it in activeIds }?.let { id ->
                 currentPlayers.firstOrNull { it.jerseyId == id && it.ownerUid.isBlank() }?.jerseyId
               }
             val firstFree =
               preferredFree
-                ?: FormationPresets.ALL_JERSEY_IDS.firstOrNull { id ->
+                ?: activeIds.firstOrNull { id ->
                   currentPlayers.firstOrNull { it.jerseyId == id }?.ownerUid.isNullOrBlank()
                 }
             if (firstFree != null) {
@@ -626,7 +634,7 @@ class TacticalRoomRepository(
       val xs = mutableListOf<Double>()
       val ys = mutableListOf<Double>()
       for (jerseyId in FormationPresets.ALL_JERSEY_IDS) {
-        val (px, py) = preset.players.getValue(jerseyId)
+        val (px, py) = preset.players[jerseyId] ?: (0.5 to 0.5)
         xs.add(px)
         ys.add(py)
         batch.update(
@@ -654,6 +662,46 @@ class TacticalRoomRepository(
       )
 
       batch.commit().await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, roomRef.path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun setSessionSquadConfig(
+    roomPin: String,
+    teamMode: SessionTeamMode,
+    playersPerTeam: Int,
+    currentBallCarrierJerseyId: String,
+  ): Result<Unit> {
+    val pin = FormationPresets.sanitizePin(roomPin)
+    val roomRef = db.collection("rooms").document(pin)
+    return try {
+      requireUserId()
+      val safeCount = FormationPresets.sanitizePlayersPerTeam(playersPerTeam)
+      val noticeText =
+        if (teamMode == SessionTeamMode.ONE_TEAM) {
+          "1 Team Only • $safeCount Light Blue players"
+        } else {
+          "2 Teams • ${safeCount}v${safeCount}"
+        }
+      val updates =
+        mutableMapOf<String, Any>(
+          "teamMode" to teamMode.name,
+          "playersPerTeam" to safeCount.toLong(),
+          "notice" to noticeText,
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+      if (
+        currentBallCarrierJerseyId.isNotBlank() &&
+          !FormationPresets.isJerseyActive(currentBallCarrierJerseyId, teamMode, safeCount)
+      ) {
+        updates["ballCarrierJerseyId"] = ""
+      }
+      roomRef.update(updates).await()
       Result.success(Unit)
     } catch (e: CancellationException) {
       throw e

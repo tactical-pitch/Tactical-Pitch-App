@@ -39,7 +39,7 @@ class TvCastController(
   private val stateHolder: MutableState<PitchUiState>,
 ) {
   private val displayManager =
-    context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+    runCatching { context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager }.getOrNull()
 
   var externalDisplays by mutableStateOf<List<Pair<Int, String>>>(emptyList())
     private set
@@ -72,20 +72,26 @@ class TvCastController(
 
   fun startListening() {
     refreshDisplays()
-    displayManager.registerDisplayListener(displayListener, Handler(Looper.getMainLooper()))
+    runCatching {
+      displayManager?.registerDisplayListener(displayListener, Handler(Looper.getMainLooper()))
+    }
   }
 
   fun stopListening() {
-    runCatching { displayManager.unregisterDisplayListener(displayListener) }
+    runCatching { displayManager?.unregisterDisplayListener(displayListener) }
     stopCasting()
   }
 
   fun refreshDisplays() {
     val presentationDisplays =
-      displayManager.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION)
+      runCatching {
+        displayManager?.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION)
+      }.getOrNull() ?: emptyArray()
     externalDisplays =
       presentationDisplays.map { display ->
-        val label = display.name?.takeIf { it.isNotBlank() } ?: "Smart TV #${display.displayId}"
+        val label =
+          runCatching { display.name }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: "Smart TV #${display.displayId}"
         display.displayId to label
       }
 
@@ -97,8 +103,12 @@ class TvCastController(
 
   fun startCasting(displayId: Int): Boolean {
     val display =
-      displayManager.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION)
-        .firstOrNull { it.displayId == displayId } ?: return false
+      runCatching {
+        displayManager
+          ?.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION)
+          ?.firstOrNull { it.displayId == displayId }
+      }.getOrNull() ?: return false
+    if (!display.isValid) return false
 
     stopCasting()
     return try {
@@ -113,7 +123,7 @@ class TvCastController(
       activePresentation = presentation
       activeDisplayId = display.displayId
       true
-    } catch (e: WindowManager.InvalidDisplayException) {
+    } catch (e: Exception) {
       Log.w(TAG, "Unable to attach presentation to display $displayId", e)
       activePresentation = null
       activeDisplayId = null
@@ -169,29 +179,40 @@ private class RugbyPitchPresentation(
     val viewModelStoreOwner = hostView.findViewTreeViewModelStoreOwner()
     val savedStateOwner = hostView.findViewTreeSavedStateRegistryOwner()
 
+    if (lifecycleOwner == null || savedStateOwner == null) {
+      Log.w("TvCastController", "Host view tree owners unavailable; cancelling external presentation")
+      runCatching { dismiss() }
+      return
+    }
+
     window?.decorView?.let { decor ->
       decor.setViewTreeLifecycleOwner(lifecycleOwner)
       decor.setViewTreeViewModelStoreOwner(viewModelStoreOwner)
       decor.setViewTreeSavedStateRegistryOwner(savedStateOwner)
     }
 
-    val composeView =
-      ComposeView(context).apply {
-        setViewTreeLifecycleOwner(lifecycleOwner)
-        setViewTreeViewModelStoreOwner(viewModelStoreOwner)
-        setViewTreeSavedStateRegistryOwner(savedStateOwner)
-        setContent {
-          TacticalPitchTheme {
-            val currentState by stateHolder
-            TvBroadcastPitchView(
-              state = currentState,
-              isExternalDisplay = true,
-              onExitTvMode = null,
-            )
+    try {
+      val composeView =
+        ComposeView(context).apply {
+          setViewTreeLifecycleOwner(lifecycleOwner)
+          setViewTreeViewModelStoreOwner(viewModelStoreOwner)
+          setViewTreeSavedStateRegistryOwner(savedStateOwner)
+          setContent {
+            TacticalPitchTheme {
+              val currentState by stateHolder
+              TvBroadcastPitchView(
+                state = currentState,
+                isExternalDisplay = true,
+                onExitTvMode = null,
+              )
+            }
           }
         }
-      }
-    setContentView(composeView)
+      setContentView(composeView)
+    } catch (e: Exception) {
+      Log.w("TvCastController", "Failed to initialize external pitch ComposeView", e)
+      runCatching { dismiss() }
+    }
   }
 }
 
