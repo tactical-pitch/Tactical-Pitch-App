@@ -21,7 +21,7 @@ import com.example.model.RoomPlayer
 import com.example.model.SessionTeamMode
 import com.example.model.TacticalArrow
 import com.example.model.TacticalRoom
-import com.example.model.UiState
+import com.example.model.TacticalStroke
 import com.example.model.UserRole
 import com.google.firebase.firestore.FirebaseFirestoreException
 import java.util.concurrent.atomic.AtomicLong
@@ -29,6 +29,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -38,7 +39,7 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -56,6 +57,7 @@ data class PitchUiState(
   val lineoutSize: LineoutSize = LineoutSize.SEVEN_MAN,
   val teamMode: SessionTeamMode = SessionTeamMode.TWO_TEAMS,
   val playersPerTeam: Int = FormationPresets.MAX_PLAYERS_PER_TEAM,
+  val muteAll: Boolean = false,
   val recording: Boolean = false,
   val ballX: Double = 0.5,
   val ballY: Double = 0.5,
@@ -64,6 +66,8 @@ data class PitchUiState(
   val arrows: List<TacticalArrow> = emptyList(),
   val arrowDrawMode: Boolean = false,
   val arrowAnchorJerseyId: String? = null,
+  val freehandStrokes: List<TacticalStroke> = emptyList(),
+  val freehandDrawMode: Boolean = false,
   val replayLength: Int = 0,
   val replayIndex: Int = 0,
   val replayPlaying: Boolean = false,
@@ -106,33 +110,16 @@ class TacticalViewModel(
     )
   val lobbyState: StateFlow<LobbyUiState> = _lobbyState.asStateFlow()
 
-  val recentRoomsState: StateFlow<UiState<List<TacticalRoom>>> =
-    repository
-      .observeRecentRooms(currentUserId)
-      .map<List<TacticalRoom>, UiState<List<TacticalRoom>>> { UiState.Success(it) }
-      .catch { error ->
-        val firestoreError =
-          generateSequence(error) { it.cause }
-            .filterIsInstance<FirebaseFirestoreException>()
-            .firstOrNull()
-        if (firestoreError == null && error is CancellationException) throw error
-        val rootError = firestoreError ?: error
-        Log.w(TAG, "Error observing recent rooms", rootError)
-        emit(UiState.Error(rootError.message ?: "Unable to load recent rooms"))
-      }
-      .stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5000L),
-        initialValue = UiState.Loading,
-      )
-
   private val activeSession = MutableStateFlow<Pair<String, ConnectionBackend>?>(null)
   private val isCoachState = MutableStateFlow(false)
   private val myJerseyState = MutableStateFlow(FormationPresets.OBSERVER_JERSEY)
   private val ballTapModeState = MutableStateFlow(false)
   private val arrowDrawModeState = MutableStateFlow(false)
   private val arrowAnchorJerseyState = MutableStateFlow<String?>(null)
+  private val freehandDrawModeState = MutableStateFlow(false)
   private val localArrowsOverride = MutableStateFlow<List<TacticalArrow>?>(null)
+  private val localFreehandOverride = MutableStateFlow<List<TacticalStroke>?>(null)
+  private val localMuteAllOverride = MutableStateFlow<Boolean?>(null)
   private val micEnabledState = MutableStateFlow(false)
   private val soundEnabledState = MutableStateFlow(true)
   private val micLevelState = MutableStateFlow(0f)
@@ -144,6 +131,20 @@ class TacticalViewModel(
 
   @Volatile private var latestMemberUids: List<String> = listOf(currentUserId)
   private val voiceSeq = AtomicLong(0L)
+  private var mutedBeforePause: Boolean = false
+  private val drawingUndoStack = ArrayDeque<Boolean>()
+
+  private data class VoiceUploadPayload(
+    val roomPin: String,
+    val speakerName: String,
+    val jerseyId: String,
+    val speaking: Boolean,
+    val seq: Long,
+    val audioB64: String,
+    val memberUids: List<String>,
+  )
+
+  private val voiceUploadChannel = Channel<VoiceUploadPayload>(Channel.CONFLATED)
 
   private val voiceManager: SquadVoiceManager? =
     appContext?.let { ctx ->
@@ -153,15 +154,20 @@ class TacticalViewModel(
         onVoiceChunkCaptured = { audioB64, speaking, rms ->
           micLevelState.value = if (speaking) rms else 0f
           val session = activeSession.value
-          if (session != null && session.second == ConnectionBackend.FIREBASE_CLOUD && micEnabledState.value) {
-            val state = pitchUiState.value
+          val state = pitchUiState.value
+          if (
+            session != null &&
+              session.second == ConnectionBackend.FIREBASE_CLOUD &&
+              micEnabledState.value &&
+              (state.isCoach || !state.muteAll)
+          ) {
             val speakerName =
               _lobbyState.value.playerNameInput.ifBlank {
                 initialDisplayName.substringBefore(" ")
               }
             val seq = voiceSeq.incrementAndGet()
-            viewModelScope.launch {
-              repository.publishVoiceChunk(
+            voiceUploadChannel.trySend(
+              VoiceUploadPayload(
                 roomPin = session.first,
                 speakerName = speakerName,
                 jerseyId = state.myJerseyId,
@@ -170,7 +176,7 @@ class TacticalViewModel(
                 audioB64 = audioB64,
                 memberUids = latestMemberUids,
               )
-            }
+            )
           }
         },
         onMicStatusError = { errorMsg ->
@@ -188,6 +194,7 @@ class TacticalViewModel(
   private var replayPlaybackJob: Job? = null
   private var joystickJob: Job? = null
   private var joystickSyncJob: Job? = null
+  private var coachDragJob: Job? = null
   private var toastJob: Job? = null
 
   private var joyVx: Double = 0.0
@@ -202,37 +209,41 @@ class TacticalViewModel(
   private var pendingBallPickup: Boolean = false
 
   private val firestoreRoomFlow =
-    activeSession.flatMapLatest { session ->
-      if (session == null || session.second != ConnectionBackend.FIREBASE_CLOUD) {
-        flowOf(null)
-      } else {
-        repository.observeRoom(session.first).catch { error ->
-          val firestoreError =
-            generateSequence(error) { it.cause }
-              .filterIsInstance<FirebaseFirestoreException>()
-              .firstOrNull()
-          if (firestoreError == null && error is CancellationException) throw error
-          showToast(firestoreError?.message ?: "Room sync interrupted")
-          emit(null)
+    activeSession
+      .flatMapLatest { session ->
+        if (session == null || session.second != ConnectionBackend.FIREBASE_CLOUD) {
+          flowOf(null)
+        } else {
+          repository.observeRoom(session.first).catch { error ->
+            val firestoreError =
+              generateSequence(error) { it.cause }
+                .filterIsInstance<FirebaseFirestoreException>()
+                .firstOrNull()
+            if (firestoreError == null && error is CancellationException) throw error
+            showToast(firestoreError?.message ?: "Room sync interrupted")
+            emit(null)
+          }
         }
       }
-    }
+      .shareIn(viewModelScope, SharingStarted.Eagerly, replay = 1)
 
   private val firestorePlayersFlow =
-    activeSession.flatMapLatest { session ->
-      if (session == null || session.second != ConnectionBackend.FIREBASE_CLOUD) {
-        flowOf(emptyList())
-      } else {
-        repository.observePlayers(session.first, currentUserId).catch { error ->
-          val firestoreError =
-            generateSequence(error) { it.cause }
-              .filterIsInstance<FirebaseFirestoreException>()
-              .firstOrNull()
-          if (firestoreError == null && error is CancellationException) throw error
-          emit(emptyList())
+    activeSession
+      .flatMapLatest { session ->
+        if (session == null || session.second != ConnectionBackend.FIREBASE_CLOUD) {
+          flowOf(emptyList())
+        } else {
+          repository.observePlayers(session.first, currentUserId).catch { error ->
+            val firestoreError =
+              generateSequence(error) { it.cause }
+                .filterIsInstance<FirebaseFirestoreException>()
+                .firstOrNull()
+            if (firestoreError == null && error is CancellationException) throw error
+            emit(emptyList())
+          }
         }
       }
-    }
+      .shareIn(viewModelScope, SharingStarted.Eagerly, replay = 1)
 
   private val firestoreReplaySyncFlow =
     activeSession.flatMapLatest { session ->
@@ -264,7 +275,10 @@ class TacticalViewModel(
     val ballTapMode: Boolean,
     val arrowDrawMode: Boolean,
     val arrowAnchorJerseyId: String?,
+    val freehandDrawMode: Boolean,
     val localArrows: List<TacticalArrow>?,
+    val localFreehand: List<TacticalStroke>?,
+    val muteAllOverride: Boolean?,
     val localOverride: Triple<String, Double, Double>?,
     val carrierOverride: String?,
     val squadConfigOverride: Pair<SessionTeamMode, Int>?,
@@ -282,6 +296,8 @@ class TacticalViewModel(
     val posOv: Triple<String, Double, Double>?,
     val carrierOv: String?,
     val arrowsOv: List<TacticalArrow>?,
+    val freehandOv: List<TacticalStroke>?,
+    val muteAllOv: Boolean?,
     val squadOv: Pair<SessionTeamMode, Int>?,
   )
 
@@ -290,14 +306,27 @@ class TacticalViewModel(
       localPlayerOverride,
       localBallCarrierOverride,
       localArrowsOverride,
+      localFreehandOverride,
+      localMuteAllOverride,
       localSquadConfigOverride,
-    ) { posOv, carrierOv, arrowsOv, squadOv ->
-      OverrideBundle(posOv, carrierOv, arrowsOv, squadOv)
+    ) { values ->
+      @Suppress("UNCHECKED_CAST")
+      OverrideBundle(
+        posOv = values[0] as Triple<String, Double, Double>?,
+        carrierOv = values[1] as String?,
+        arrowsOv = values[2] as List<TacticalArrow>?,
+        freehandOv = values[3] as List<TacticalStroke>?,
+        muteAllOv = values[4] as Boolean?,
+        squadOv = values[5] as Pair<SessionTeamMode, Int>?,
+      )
     }
 
-  private val arrowModeFlow =
-    combine(arrowDrawModeState, arrowAnchorJerseyState) { drawMode, anchor ->
-      drawMode to anchor
+  private val drawModeFlow =
+    combine(arrowDrawModeState, arrowAnchorJerseyState, freehandDrawModeState) {
+      arrowMode,
+      anchor,
+      freehandMode ->
+      Triple(arrowMode, anchor, freehandMode)
     }
 
   private val voiceUiFlow =
@@ -321,7 +350,7 @@ class TacticalViewModel(
       isCoachState,
       myJerseyState,
       ballTapModeState,
-      arrowModeFlow,
+      drawModeFlow,
       localOverridesFlow,
       toastState,
     ) { values ->
@@ -330,16 +359,19 @@ class TacticalViewModel(
       val jersey = values[1] as String
       val ballTap = values[2] as Boolean
       @Suppress("UNCHECKED_CAST")
-      val arrowMode = values[3] as Pair<Boolean, String?>
+      val drawMode = values[3] as Triple<Boolean, String?, Boolean>
       val overrides = values[4] as OverrideBundle
       val toast = values[5] as String?
       LocalBundle(
         isCoach = coach,
         myJerseyId = jersey,
         ballTapMode = ballTap,
-        arrowDrawMode = arrowMode.first,
-        arrowAnchorJerseyId = arrowMode.second,
+        arrowDrawMode = drawMode.first,
+        arrowAnchorJerseyId = drawMode.second,
+        freehandDrawMode = drawMode.third,
         localArrows = overrides.arrowsOv,
+        localFreehand = overrides.freehandOv,
+        muteAllOverride = overrides.muteAllOv,
         localOverride = overrides.posOv,
         carrierOverride = overrides.carrierOv,
         squadConfigOverride = overrides.squadOv,
@@ -380,6 +412,7 @@ class TacticalViewModel(
             mode = tick.mode,
             teamMode = squadOv?.first ?: tick.teamMode,
             playersPerTeam = squadOv?.second ?: tick.playersPerTeam,
+            muteAll = local.muteAllOverride ?: tick.muteAll,
             recording = tick.recording,
             ballX = tick.ballX,
             ballY = tick.ballY,
@@ -387,6 +420,8 @@ class TacticalViewModel(
             arrows = local.localArrows ?: emptyList(),
             arrowDrawMode = local.arrowDrawMode,
             arrowAnchorJerseyId = local.arrowAnchorJerseyId,
+            freehandStrokes = local.localFreehand ?: emptyList(),
+            freehandDrawMode = local.freehandDrawMode,
             replayLength = tick.replayLength,
             replayIndex = tick.replayIndex,
             replayPlaying = tick.replayPlaying,
@@ -452,6 +487,8 @@ class TacticalViewModel(
           else (room?.replayCount?.toInt() ?: 0)
 
         val resolvedArrows = local.localArrows ?: (room?.arrows ?: emptyList())
+        val resolvedStrokes = local.localFreehand ?: (room?.freehandStrokes ?: emptyList())
+        val resolvedMuteAll = local.muteAllOverride ?: (room?.muteAll ?: false)
 
         PitchUiState(
           inRoom = true,
@@ -465,6 +502,7 @@ class TacticalViewModel(
           lineoutSize = LineoutSize.fromRaw(room?.lineoutSize),
           teamMode = resolvedTeamMode,
           playersPerTeam = resolvedPlayersPerTeam,
+          muteAll = resolvedMuteAll,
           recording = room?.recording ?: false,
           ballX = resolvedBallX,
           ballY = resolvedBallY,
@@ -473,6 +511,8 @@ class TacticalViewModel(
           arrows = resolvedArrows,
           arrowDrawMode = local.arrowDrawMode,
           arrowAnchorJerseyId = local.arrowAnchorJerseyId,
+          freehandStrokes = resolvedStrokes,
+          freehandDrawMode = local.freehandDrawMode,
           replayLength = effectiveReplayLen,
           replayIndex = room?.replayIndex?.toInt() ?: 0,
           replayPlaying = room?.replayPlaying ?: false,
@@ -488,11 +528,27 @@ class TacticalViewModel(
       }
     }.stateIn(
       scope = viewModelScope,
-      started = SharingStarted.WhileSubscribed(5000L),
+      started = SharingStarted.Eagerly,
       initialValue = PitchUiState(),
     )
 
   init {
+    viewModelScope.launch {
+      for (payload in voiceUploadChannel) {
+        runCatching {
+          repository.publishVoiceChunk(
+            roomPin = payload.roomPin,
+            speakerName = payload.speakerName,
+            jerseyId = payload.jerseyId,
+            speaking = payload.speaking,
+            seq = payload.seq,
+            audioB64 = payload.audioB64,
+            memberUids = payload.memberUids,
+          )
+        }
+      }
+    }
+
     viewModelScope.launch {
       wsClient.events.collect { event ->
         when (event) {
@@ -531,6 +587,11 @@ class TacticalViewModel(
         if (room.notice.isNotBlank() && room.notice != lastSeenNotice) {
           lastSeenNotice = room.notice
           showToast(room.notice)
+        }
+        val resolvedCoach = isCoachState.value || (currentUserId in room.coachUids)
+        if (!resolvedCoach && room.muteAll && micEnabledState.value) {
+          setMicEnabled(false)
+          showToast("Coach muted all players")
         }
         val playersMap = players.associateBy { it.jerseyId }
         val teamMode = SessionTeamMode.fromRaw(room.teamMode)
@@ -578,7 +639,7 @@ class TacticalViewModel(
           }
         }
         .collect { streams ->
-          voiceManager?.onRemoteStreamsUpdated(streams, currentUserId)
+          runCatching { voiceManager?.onRemoteStreamsUpdated(streams, currentUserId) }
           activeSpeakersState.value =
             streams
               .filter { it.speaking }
@@ -671,7 +732,12 @@ class TacticalViewModel(
           localReplayLength.value = 0
           localPlayerOverride.value = null
           localBallCarrierOverride.value = null
+          localFreehandOverride.value = null
+          localMuteAllOverride.value = null
           localSquadConfigOverride.value = null
+          freehandDrawModeState.value = false
+          mutedBeforePause = false
+          drawingUndoStack.clear()
           lastSeenNotice = ""
           isCoachState.value = joined.isCoach
           myJerseyState.value = joined.claimedJerseyId
@@ -700,10 +766,15 @@ class TacticalViewModel(
     localPlayerOverride.value = null
     localBallCarrierOverride.value = null
     localArrowsOverride.value = null
+    localFreehandOverride.value = null
+    localMuteAllOverride.value = null
     localSquadConfigOverride.value = null
     arrowDrawModeState.value = false
     arrowAnchorJerseyState.value = null
+    freehandDrawModeState.value = false
     ballTapModeState.value = false
+    mutedBeforePause = false
+    drawingUndoStack.clear()
     if (session.second == ConnectionBackend.CUSTOM_WEBSOCKET) {
       wsClient.disconnect()
       activeSession.value = null
@@ -731,8 +802,13 @@ class TacticalViewModel(
     micLevelState.value = 0f
     activeSpeakersState.value = emptyList()
     localArrowsOverride.value = null
+    localFreehandOverride.value = null
+    localMuteAllOverride.value = null
     arrowDrawModeState.value = false
     arrowAnchorJerseyState.value = null
+    freehandDrawModeState.value = false
+    mutedBeforePause = false
+    drawingUndoStack.clear()
     wsClient.disconnect()
     activeSession.value = null
     if (session != null && session.second == ConnectionBackend.FIREBASE_CLOUD) {
@@ -784,6 +860,7 @@ class TacticalViewModel(
       if (turnedOn) {
         arrowDrawModeState.value = false
         arrowAnchorJerseyState.value = null
+        freehandDrawModeState.value = false
       }
       turnedOn
     }
@@ -795,6 +872,13 @@ class TacticalViewModel(
     val state = pitchUiState.value
     if (!state.inRoom) return
     if (enabled) {
+      if (!state.isCoach && state.muteAll) {
+        micEnabledState.value = false
+        micLevelState.value = 0f
+        voiceManager?.stopCapture()
+        showToast("Coach muted all players")
+        return
+      }
       val started = voiceManager?.startCapture() ?: false
       micEnabledState.value = started
       if (started) {
@@ -836,7 +920,7 @@ class TacticalViewModel(
     showToast(message)
   }
 
-  // --- Coach Tap-to-Draw Tactical Arrows ---
+  // --- Coach Tap-to-Draw Tactical Arrows & Freehand Pen ---
 
   fun toggleArrowDrawMode() {
     val state = pitchUiState.value
@@ -845,8 +929,22 @@ class TacticalViewModel(
     arrowDrawModeState.value = next
     arrowAnchorJerseyState.value = null
     if (next) {
+      freehandDrawModeState.value = false
       ballTapModeState.value = false
-      showToast("Arrows ON — tap the field to draw where players run")
+      showToast("Arrows ON — tap or drag on the field to draw running lines")
+    }
+  }
+
+  fun toggleFreehandDrawMode() {
+    val state = pitchUiState.value
+    if (!state.isCoach || state.mode == PitchMode.REPLAY) return
+    val next = !freehandDrawModeState.value
+    freehandDrawModeState.value = next
+    if (next) {
+      arrowDrawModeState.value = false
+      arrowAnchorJerseyState.value = null
+      ballTapModeState.value = false
+      showToast("Freehand Pen ON — draw directly on the field")
     }
   }
 
@@ -936,6 +1034,7 @@ class TacticalViewModel(
   private fun appendAndSaveArrow(newArrow: TacticalArrow) {
     val state = pitchUiState.value
     val updated = (state.arrows + FormationPresets.sanitizeArrow(newArrow)).takeLast(30)
+    drawingUndoStack.addLast(false)
     localArrowsOverride.value = updated
     if (state.backend == ConnectionBackend.FIREBASE_CLOUD) {
       viewModelScope.launch {
@@ -950,29 +1049,83 @@ class TacticalViewModel(
     }
   }
 
-  fun undoLastArrow() {
+  fun addFreehandStroke(points: List<Pair<Double, Double>>, colorKey: String = "yellow") {
     val state = pitchUiState.value
-    if (!state.isCoach || state.arrows.isEmpty()) return
-    val updated = state.arrows.dropLast(1)
-    localArrowsOverride.value = updated
+    if (!state.isCoach || state.mode == PitchMode.REPLAY) return
+    val raw =
+      TacticalStroke(
+        id = "ST${System.currentTimeMillis()}_${state.freehandStrokes.size}",
+        pointsX = points.map { it.first },
+        pointsY = points.map { it.second },
+        colorKey = colorKey,
+      )
+    val clean = FormationPresets.sanitizeStroke(raw) ?: return
+    drawingUndoStack.addLast(true)
+    val updated =
+      (state.freehandStrokes + clean).takeLast(FormationPresets.MAX_FREEHAND_STROKES)
+    localFreehandOverride.value = updated
     if (state.backend == ConnectionBackend.FIREBASE_CLOUD) {
       viewModelScope.launch {
-        repository.saveArrows(state.roomPin, updated).also {
-          localArrowsOverride.value = null
+        repository
+          .saveFreehandStrokes(state.roomPin, updated)
+          .onSuccess { localFreehandOverride.value = null }
+          .onFailure { err ->
+            localFreehandOverride.value = null
+            showToast(err.message ?: "Could not save freehand drawing")
+          }
+      }
+    }
+  }
+
+  fun undoLastDrawing() {
+    val state = pitchUiState.value
+    if (!state.isCoach) return
+    val undoStroke =
+      if (drawingUndoStack.isNotEmpty()) {
+        val lastIsStroke = drawingUndoStack.removeLast()
+        if (lastIsStroke && state.freehandStrokes.isNotEmpty()) true
+        else if (!lastIsStroke && state.arrows.isNotEmpty()) false
+        else state.freehandStrokes.isNotEmpty()
+      } else {
+        state.freehandStrokes.isNotEmpty() &&
+          (state.freehandDrawMode || state.arrows.isEmpty())
+      }
+
+    if (undoStroke && state.freehandStrokes.isNotEmpty()) {
+      val updated = state.freehandStrokes.dropLast(1)
+      localFreehandOverride.value = updated
+      if (state.backend == ConnectionBackend.FIREBASE_CLOUD) {
+        viewModelScope.launch {
+          repository.saveFreehandStrokes(state.roomPin, updated).also {
+            localFreehandOverride.value = null
+          }
+        }
+      }
+    } else if (state.arrows.isNotEmpty()) {
+      val updated = state.arrows.dropLast(1)
+      localArrowsOverride.value = updated
+      if (state.backend == ConnectionBackend.FIREBASE_CLOUD) {
+        viewModelScope.launch {
+          repository.saveArrows(state.roomPin, updated).also {
+            localArrowsOverride.value = null
+          }
         }
       }
     }
   }
 
-  fun clearArrows() {
+  fun clearDrawings() {
     val state = pitchUiState.value
     if (!state.isCoach) return
+    drawingUndoStack.clear()
     arrowAnchorJerseyState.value = null
     localArrowsOverride.value = emptyList()
+    localFreehandOverride.value = emptyList()
     if (state.backend == ConnectionBackend.FIREBASE_CLOUD) {
       viewModelScope.launch {
-        repository.saveArrows(state.roomPin, emptyList()).also {
+        repository.clearDrawings(state.roomPin).also {
           localArrowsOverride.value = null
+          localFreehandOverride.value = null
         }
       }
     }
@@ -1051,16 +1204,18 @@ class TacticalViewModel(
       return
     }
     val isCarrier = jerseyId == state.ballCarrierJerseyId
-    viewModelScope.launch {
-      repository.updatePlayerPositionWithBall(
-        roomPin = state.roomPin,
-        jerseyId = jerseyId,
-        x = nx,
-        y = ny,
-        updateBall = isCarrier,
-        carrierJerseyId = null,
-      )
-    }
+    coachDragJob?.cancel()
+    coachDragJob =
+      viewModelScope.launch {
+        repository.updatePlayerPositionWithBall(
+          roomPin = state.roomPin,
+          jerseyId = jerseyId,
+          x = nx,
+          y = ny,
+          updateBall = isCarrier,
+          carrierJerseyId = null,
+        )
+      }
   }
 
   fun updateJoystick(vx: Double, vy: Double, active: Boolean) {
@@ -1246,13 +1401,85 @@ class TacticalViewModel(
   fun togglePause() {
     val state = pitchUiState.value
     if (!state.isCoach || state.mode == PitchMode.REPLAY) return
+    val pausing = state.mode == PitchMode.LIVE
+    if (pausing) {
+      mutedBeforePause = state.muteAll
+      freehandDrawModeState.value = true
+      arrowDrawModeState.value = false
+      arrowAnchorJerseyState.value = null
+      ballTapModeState.value = false
+      localMuteAllOverride.value = true
+      showToast("PAUSED — Players muted • Draw on field to point out issues")
+      if (state.backend == ConnectionBackend.CUSTOM_WEBSOCKET) {
+        wsClient.sendCoachCmd("TOGGLE_PAUSE")
+        return
+      }
+      viewModelScope.launch {
+        repository
+          .updateCoachRoomState(
+            state.roomPin,
+            mapOf(
+              "mode" to PitchMode.PAUSED.name,
+              "muteAll" to true,
+              "notice" to "Coach paused play • All players muted",
+            ),
+          )
+          .also { localMuteAllOverride.value = null }
+      }
+    } else {
+      val restoreMute = mutedBeforePause
+      mutedBeforePause = false
+      freehandDrawModeState.value = false
+      localMuteAllOverride.value = restoreMute
+      if (state.backend == ConnectionBackend.CUSTOM_WEBSOCKET) {
+        wsClient.sendCoachCmd("TOGGLE_PAUSE")
+        return
+      }
+      viewModelScope.launch {
+        repository
+          .updateCoachRoomState(
+            state.roomPin,
+            mapOf(
+              "mode" to PitchMode.LIVE.name,
+              "muteAll" to restoreMute,
+              "notice" to
+                if (restoreMute) "Play resumed (Players muted)"
+                else "Play resumed • Players unmuted",
+            ),
+          )
+          .also { localMuteAllOverride.value = null }
+      }
+    }
+  }
+
+  fun toggleMuteAll() {
+    val state = pitchUiState.value
+    if (!state.isCoach || !state.inRoom) return
+    val nextMute = !state.muteAll
+    mutedBeforePause = nextMute
+    localMuteAllOverride.value = nextMute
+    showToast(
+      if (nextMute) "All players muted — only Coach can talk"
+      else "Players unmuted"
+    )
     if (state.backend == ConnectionBackend.CUSTOM_WEBSOCKET) {
-      wsClient.sendCoachCmd("TOGGLE_PAUSE")
       return
     }
-    val nextMode = if (state.mode == PitchMode.LIVE) PitchMode.PAUSED else PitchMode.LIVE
     viewModelScope.launch {
-      repository.updateCoachRoomState(state.roomPin, mapOf("mode" to nextMode.name))
+      repository
+        .updateCoachRoomState(
+          state.roomPin,
+          mapOf(
+            "muteAll" to nextMute,
+            "notice" to
+              if (nextMute) "Coach muted all players"
+              else "Coach unmuted players",
+          ),
+        )
+        .also { localMuteAllOverride.value = null }
+        .onFailure { err ->
+          showToast(err.message ?: "Unable to update Mute All")
+        }
     }
   }
 
@@ -1428,10 +1655,13 @@ class TacticalViewModel(
     localPlayerOverride.value = null
     localBallCarrierOverride.value = null
     localArrowsOverride.value = emptyList()
+    localFreehandOverride.value = emptyList()
     arrowAnchorJerseyState.value = null
+    drawingUndoStack.clear()
     viewModelScope.launch {
       repository.setFormation(state.roomPin, formation, zone, lineoutSize).also {
         localArrowsOverride.value = null
+        localFreehandOverride.value = null
       }.onFailure { err ->
         showToast(err.message ?: "Unable to update tactical setup")
       }
@@ -1537,7 +1767,9 @@ class TacticalViewModel(
     stopReplayLoop()
     joystickJob?.cancel()
     joystickSyncJob?.cancel()
-    voiceManager?.stopAll()
+    coachDragJob?.cancel()
+    voiceUploadChannel.close()
+    voiceManager?.shutdown()
     wsClient.disconnect()
   }
 

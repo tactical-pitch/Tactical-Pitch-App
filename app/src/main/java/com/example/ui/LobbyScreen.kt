@@ -6,8 +6,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -33,8 +31,6 @@ import androidx.compose.material.icons.filled.Policy
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.SportsRugby
 import androidx.compose.material.icons.filled.VerifiedUser
-import androidx.compose.material3.AssistChip
-import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -69,11 +65,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.BorderStroke
 import com.example.R
 import com.example.model.ConnectionBackend
-import com.example.model.FieldZone
-import com.example.model.FormationType
-import com.example.model.LineoutSize
-import com.example.model.TacticalRoom
-import com.example.model.UiState
 import com.example.model.UserRole
 import com.example.ui.components.DeleteAccountConfirmDialog
 import com.example.ui.components.LegalPolicyDialog
@@ -87,13 +78,11 @@ import com.example.ui.theme.SkyBlueLight
 import com.example.ui.theme.SkyBlueMuted
 import com.example.ui.theme.SkyBluePrimary
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun LobbyScreen(
   userDisplayName: String,
   userEmail: String,
   lobbyState: LobbyUiState,
-  recentRoomsState: UiState<List<TacticalRoom>>,
   onPinChange: (String) -> Unit,
   onGenerateNewPin: () -> Unit,
   onNameChange: (String) -> Unit,
@@ -402,50 +391,6 @@ fun LobbyScreen(
               style = MaterialTheme.typography.bodyMedium,
               color = MaterialTheme.colorScheme.error,
             )
-          }
-        }
-      }
-
-      // Recent Cloud Rooms
-      if (
-        lobbyState.backend == ConnectionBackend.FIREBASE_CLOUD &&
-          recentRoomsState is UiState.Success &&
-          recentRoomsState.data.isNotEmpty()
-      ) {
-        Spacer(modifier = Modifier.height(16.dp))
-        Column(
-          modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth(),
-          verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-          Text(
-            text = "Recent Tactical Rooms",
-            style = MaterialTheme.typography.labelLarge,
-            color = SkyBlueMuted,
-          )
-          FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-          ) {
-            recentRoomsState.data.forEach { room ->
-              val formation = FormationType.fromRaw(room.formation)
-              val zoneName = FieldZone.fromRaw(room.fieldZone).displayName
-              val detail =
-                if (formation.isLineout) {
-                  "${LineoutSize.fromRaw(room.lineoutSize).shortLabel}, $zoneName"
-                } else {
-                  zoneName
-                }
-              AssistChip(
-                onClick = { if (!lobbyState.isJoining) onEnterPitch(room.pin) },
-                enabled = !lobbyState.isJoining,
-                label = { Text("PIN ${room.pin} • ${formation.displayName} ($detail)") },
-                colors =
-                  AssistChipDefaults.assistChipColors(
-                    containerColor = Navy800,
-                    labelColor = PureWhite,
-                  ),
-              )
-            }
           }
         }
       }

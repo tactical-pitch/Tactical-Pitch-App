@@ -54,6 +54,10 @@
           "type": "integer",
           "description": "Active players displayed per team on the field (1 to 15)."
         },
+        "muteAll": {
+          "type": "boolean",
+          "description": "When true, non-coach players are muted while the coach can still speak."
+        },
         "recording": {
           "type": "boolean",
           "description": "Whether coach replay recording is active."
@@ -73,6 +77,10 @@
         "arrows": {
           "type": "array",
           "description": "Bounded list (max 30) of coach-drawn running arrows {id, startX, startY, endX, endY, team, jerseyId}."
+        },
+        "freehandStrokes": {
+          "type": "array",
+          "description": "Bounded list (max 25) of coach-drawn freehand telestrator strokes {id, pointsX, pointsY, colorKey}."
         },
         "replayCount": {
           "type": "integer",

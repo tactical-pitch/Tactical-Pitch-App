@@ -94,7 +94,6 @@ private fun AuthenticatedTacticalShell(user: FirebaseUser) {
     )
 
   val lobbyState by viewModel.lobbyState.collectAsStateWithLifecycle()
-  val recentRoomsState by viewModel.recentRoomsState.collectAsStateWithLifecycle()
   val pitchState by viewModel.pitchUiState.collectAsStateWithLifecycle()
 
   if (!pitchState.inRoom) {
@@ -102,7 +101,6 @@ private fun AuthenticatedTacticalShell(user: FirebaseUser) {
       userDisplayName = user.displayName ?: "",
       userEmail = user.email ?: "",
       lobbyState = lobbyState,
-      recentRoomsState = recentRoomsState,
       onPinChange = viewModel::updatePin,
       onGenerateNewPin = viewModel::generateNewPin,
       onNameChange = viewModel::updatePlayerName,
@@ -140,6 +138,7 @@ private fun AuthenticatedTacticalShell(user: FirebaseUser) {
       onJoystickChanged = viewModel::updateJoystick,
       onForceResetStick = viewModel::forceResetStick,
       onTogglePause = viewModel::togglePause,
+      onToggleMuteAll = viewModel::toggleMuteAll,
       onToggleRecord = viewModel::toggleRecord,
       onToggleReplayMode = viewModel::toggleReplayMode,
       onToggleReplayPlay = viewModel::toggleReplayPlay,
@@ -152,8 +151,10 @@ private fun AuthenticatedTacticalShell(user: FirebaseUser) {
       onToggleArrowDrawMode = viewModel::toggleArrowDrawMode,
       onCoachArrowFieldTap = viewModel::onCoachArrowFieldTap,
       onCreateCustomArrow = viewModel::createCustomArrow,
-      onUndoArrow = viewModel::undoLastArrow,
-      onClearArrows = viewModel::clearArrows,
+      onToggleFreehandDrawMode = viewModel::toggleFreehandDrawMode,
+      onCreateFreehandStroke = viewModel::addFreehandStroke,
+      onUndoDrawing = viewModel::undoLastDrawing,
+      onClearDrawings = viewModel::clearDrawings,
       onLeaveRoom = viewModel::leaveRoom,
     )
   }

@@ -116,6 +116,15 @@ data class TacticalArrow(
 
 @Keep
 @IgnoreExtraProperties
+data class TacticalStroke(
+  val id: String = "",
+  val pointsX: List<Double> = emptyList(),
+  val pointsY: List<Double> = emptyList(),
+  val colorKey: String = "yellow",
+)
+
+@Keep
+@IgnoreExtraProperties
 data class TacticalRoom(
   @DocumentId val id: String = "",
   val pin: String = "",
@@ -129,11 +138,13 @@ data class TacticalRoom(
   val lineoutSize: String = LineoutSize.SEVEN_MAN.name,
   val teamMode: String = SessionTeamMode.TWO_TEAMS.name,
   val playersPerTeam: Long = 15L,
+  val muteAll: Boolean = false,
   val recording: Boolean = false,
   val ballX: Double = 0.5,
   val ballY: Double = 0.5,
   val ballCarrierJerseyId: String = "",
   val arrows: List<TacticalArrow> = emptyList(),
+  val freehandStrokes: List<TacticalStroke> = emptyList(),
   val replayCount: Long = 0L,
   val replayIndex: Long = 0L,
   val replayPlaying: Boolean = false,
@@ -226,6 +237,8 @@ object FormationPresets {
 
   const val MIN_PLAYERS_PER_TEAM = 1
   const val MAX_PLAYERS_PER_TEAM = 15
+  const val MAX_FREEHAND_STROKES = 25
+  const val MAX_POINTS_PER_STROKE = 60
 
   val ALL_JERSEY_IDS: List<String> = buildList {
     for (i in 1..15) add("H$i")
@@ -333,6 +346,20 @@ object FormationPresets {
       endY = clampY(arrow.endY),
       team = validTeam,
       jerseyId = validJersey,
+    )
+  }
+
+  fun sanitizeStroke(stroke: TacticalStroke): TacticalStroke? {
+    val pairCount = minOf(stroke.pointsX.size, stroke.pointsY.size, MAX_POINTS_PER_STROKE)
+    if (pairCount < 2) return null
+    val validColor =
+      if (stroke.colorKey in setOf("yellow", "light_blue", "red", "white")) stroke.colorKey
+      else "yellow"
+    return TacticalStroke(
+      id = stroke.id.ifBlank { "S${System.currentTimeMillis()}" }.take(40),
+      pointsX = stroke.pointsX.take(pairCount).map { clampX(it) },
+      pointsY = stroke.pointsY.take(pairCount).map { clampY(it) },
+      colorKey = validColor,
     )
   }
 

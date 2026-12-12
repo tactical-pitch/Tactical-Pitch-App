@@ -52,6 +52,18 @@ service cloud.firestore {
              (a.jerseyId == '' || isValidJerseyId(a.jerseyId));
     }
 
+    function isValidFreehandStroke(s) {
+      return s is map &&
+             s.keys().hasAll(['id', 'pointsX', 'pointsY', 'colorKey']) &&
+             s.keys().hasOnly(['id', 'pointsX', 'pointsY', 'colorKey']) &&
+             s.id is string && s.id.size() >= 1 && s.id.size() <= 40 &&
+             s.pointsX is list && s.pointsX.size() >= 2 && s.pointsX.size() <= 60 &&
+             s.pointsX[0] is number &&
+             s.pointsY is list && s.pointsY.size() == s.pointsX.size() &&
+             s.pointsY[0] is number &&
+             s.colorKey in ['yellow', 'light_blue', 'red', 'white'];
+    }
+
     function isValidRoom(data) {
       return data.pin is string && data.pin.size() >= 1 && data.pin.size() <= 12 &&
              data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128 &&
@@ -66,11 +78,13 @@ service cloud.firestore {
              (!('lineoutSize' in data) || data.lineoutSize in ['THREE_MAN', 'FOUR_MAN', 'FIVE_MAN', 'SIX_MAN', 'SEVEN_MAN']) &&
              (!('teamMode' in data) || data.teamMode in ['TWO_TEAMS', 'ONE_TEAM']) &&
              (!('playersPerTeam' in data) || (data.playersPerTeam is int && data.playersPerTeam >= 1 && data.playersPerTeam <= 15)) &&
+             (!('muteAll' in data) || data.muteAll is bool) &&
              data.recording is bool &&
              isValidCoordX(data.ballX) &&
              isValidCoordY(data.ballY) &&
              (!('ballCarrierJerseyId' in data) || data.ballCarrierJerseyId == '' || isValidJerseyId(data.ballCarrierJerseyId)) &&
              (!('arrows' in data) || (data.arrows is list && data.arrows.size() <= 30 && (data.arrows.size() == 0 || isValidArrow(data.arrows[0])))) &&
+             (!('freehandStrokes' in data) || (data.freehandStrokes is list && data.freehandStrokes.size() <= 25 && (data.freehandStrokes.size() == 0 || isValidFreehandStroke(data.freehandStrokes[0])))) &&
              data.replayCount is int && data.replayCount >= 0 && data.replayCount <= 5400 &&
              data.replayIndex is int && data.replayIndex >= 0 && data.replayIndex <= 5400 &&
              data.replayPlaying is bool &&
@@ -137,7 +151,7 @@ service cloud.firestore {
                        incoming().keys().hasOnly([
                          'pin', 'createdByUid', 'coachUids', 'memberUids', 'coachPasscode',
                          'mode', 'formation', 'fieldZone', 'lineoutSize', 'teamMode', 'playersPerTeam',
-                         'recording', 'ballX', 'ballY', 'ballCarrierJerseyId', 'arrows',
+                         'muteAll', 'recording', 'ballX', 'ballY', 'ballCarrierJerseyId', 'arrows', 'freehandStrokes',
                          'replayCount', 'replayIndex', 'replayPlaying', 'notice', 'createdAt', 'updatedAt'
                        ]) &&
                        isValidRoom(incoming()) &&
@@ -177,12 +191,12 @@ service cloud.firestore {
                            existing().mode == 'LIVE' &&
                            incoming().diff(existing()).affectedKeys().hasOnly(['ballX', 'ballY', 'ballCarrierJerseyId', 'updatedAt'])
                          ) ||
-                         // Action 4: Coach updates room mode, formation, squad config, recording, replay, ball, arrows, or notice
+                         // Action 4: Coach updates room mode, muteAll, formation, squad config, recording, replay, ball, arrows, freehandStrokes, or notice
                          (
                            request.auth.uid in existing().coachUids &&
                            incoming().diff(existing()).affectedKeys().hasOnly([
-                             'mode', 'formation', 'fieldZone', 'lineoutSize', 'teamMode', 'playersPerTeam',
-                             'recording', 'ballX', 'ballY', 'ballCarrierJerseyId', 'arrows',
+                             'mode', 'muteAll', 'formation', 'fieldZone', 'lineoutSize', 'teamMode', 'playersPerTeam',
+                             'recording', 'ballX', 'ballY', 'ballCarrierJerseyId', 'arrows', 'freehandStrokes',
                              'replayCount', 'replayIndex', 'replayPlaying', 'notice', 'updatedAt'
                            ])
                          )
@@ -337,7 +351,11 @@ service cloud.firestore {
                          incoming().speakerUid == request.auth.uid &&
                          request.auth.uid in incoming().memberUids &&
                          exists(/databases/$(database)/documents/rooms/$(roomId)) &&
-                         request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomId)).data.memberUids;
+                         request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomId)).data.memberUids &&
+                         (request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomId)).data.coachUids ||
+                          !('muteAll' in get(/databases/$(database)/documents/rooms/$(roomId)).data) ||
+                          get(/databases/$(database)/documents/rooms/$(roomId)).data.muteAll == false ||
+                          incoming().speaking == false);
 
         allow update: if isSignedIn() &&
                          isValidId(roomId) &&
@@ -348,6 +366,10 @@ service cloud.firestore {
                          request.auth.uid in incoming().memberUids &&
                          exists(/databases/$(database)/documents/rooms/$(roomId)) &&
                          request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomId)).data.memberUids &&
+                         (request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomId)).data.coachUids ||
+                          !('muteAll' in get(/databases/$(database)/documents/rooms/$(roomId)).data) ||
+                          get(/databases/$(database)/documents/rooms/$(roomId)).data.muteAll == false ||
+                          incoming().speaking == false) &&
                          incoming().diff(existing()).affectedKeys().hasOnly([
                            'speakerName', 'jerseyId', 'speaking', 'seq', 'sampleRate', 'audioB64', 'memberUids', 'updatedAt'
                          ]);

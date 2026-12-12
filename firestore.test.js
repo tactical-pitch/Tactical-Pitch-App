@@ -37,10 +37,12 @@ function buildRoomPayload(creatorUid, coachUids = [creatorUid], memberUids = [cr
     lineoutSize: "SEVEN_MAN",
     teamMode: "TWO_TEAMS",
     playersPerTeam: 15,
+    muteAll: false,
     recording: false,
     ballX: 0.5,
     ballY: 0.5,
     ballCarrierJerseyId: "",
+    freehandStrokes: [],
     replayCount: 0,
     replayIndex: 0,
     replayPlaying: false,
@@ -441,5 +443,74 @@ test("Player B cannot hijack Player A jersey, and outsider cannot read subcollec
   );
   await assertFails(
     outsiderDb.collection("rooms").doc(ROOM_PIN).collection("voice").doc(PLAYER_A_UID).get()
+  );
+
+  // Coach can draw/clear freehandStrokes and muteAll; Player cannot modify them or speak while muted
+  await assertSucceeds(
+    coachDb.collection("rooms").doc(ROOM_PIN).update({
+      mode: "PAUSED",
+      muteAll: true,
+      freehandStrokes: [
+        {
+          id: "S1",
+          pointsX: [0.25, 0.35, 0.48],
+          pointsY: [0.30, 0.42, 0.55],
+          colorKey: "yellow",
+        },
+      ],
+      updatedAt: nowTs(),
+    })
+  );
+  await assertFails(
+    playerADb.collection("rooms").doc(ROOM_PIN).update({
+      muteAll: false,
+      updatedAt: nowTs(),
+    })
+  );
+  await assertFails(
+    playerADb.collection("rooms").doc(ROOM_PIN).update({
+      freehandStrokes: [],
+      updatedAt: nowTs(),
+    })
+  );
+  // Muted player cannot publish speaking=true, but can send speaking=false cleanup and Coach can still speak
+  await assertFails(
+    playerADb.collection("rooms").doc(ROOM_PIN).collection("voice").doc(PLAYER_A_UID).set({
+      speakerUid: PLAYER_A_UID,
+      speakerName: "PlayerA",
+      jerseyId: "H10",
+      speaking: true,
+      seq: 3,
+      sampleRate: 8000,
+      audioB64: "AAAA",
+      memberUids: [COACH_UID, PLAYER_A_UID],
+      updatedAt: nowTs(),
+    })
+  );
+  await assertSucceeds(
+    playerADb.collection("rooms").doc(ROOM_PIN).collection("voice").doc(PLAYER_A_UID).set({
+      speakerUid: PLAYER_A_UID,
+      speakerName: "PlayerA",
+      jerseyId: "H10",
+      speaking: false,
+      seq: 4,
+      sampleRate: 8000,
+      audioB64: "",
+      memberUids: [COACH_UID, PLAYER_A_UID],
+      updatedAt: nowTs(),
+    })
+  );
+  await assertSucceeds(
+    coachDb.collection("rooms").doc(ROOM_PIN).collection("voice").doc(COACH_UID).set({
+      speakerUid: COACH_UID,
+      speakerName: "Coach",
+      jerseyId: "NONE",
+      speaking: true,
+      seq: 1,
+      sampleRate: 8000,
+      audioB64: "AAAA",
+      memberUids: [COACH_UID, PLAYER_A_UID],
+      updatedAt: nowTs(),
+    })
   );
 });

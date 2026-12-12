@@ -22,6 +22,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -39,6 +40,7 @@ import com.example.model.PitchMode
 import com.example.model.RoomPlayer
 import com.example.model.SessionTeamMode
 import com.example.model.TacticalArrow
+import com.example.model.TacticalStroke
 import com.example.ui.theme.ActiveTeammateGold
 import com.example.ui.theme.AwayJerseyRed
 import com.example.ui.theme.ErrorCoral
@@ -80,6 +82,8 @@ fun RugbyPitchCanvas(
   arrows: List<TacticalArrow> = emptyList(),
   arrowDrawMode: Boolean = false,
   arrowAnchorJerseyId: String? = null,
+  freehandStrokes: List<TacticalStroke> = emptyList(),
+  freehandDrawMode: Boolean = false,
   localOverride: Triple<String, Double, Double>?,
   onBallMoved: (Double, Double) -> Unit,
   onPassBallToPlayer: (String) -> Unit = {},
@@ -87,13 +91,18 @@ fun RugbyPitchCanvas(
   onCoachDragPlayer: (String, Double, Double) -> Unit,
   onCoachArrowTap: (Double, Double, String?) -> Unit = { _, _, _ -> },
   onCreateCustomArrow: (Double, Double, Double, Double, String?) -> Unit = { _, _, _, _, _ -> },
+  onCreateFreehandStroke: (List<Pair<Double, Double>>) -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
-  val textMeasurer = rememberTextMeasurer()
+  val textMeasurer = rememberTextMeasurer(cacheSize = 64)
   val fieldDashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(12f, 12f), 0f) }
   val previewDashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(16f, 10f), 0f) }
   val numberLayoutCache = remember { mutableMapOf<String, TextLayoutResult>() }
+  val nameLayoutCache = remember { mutableMapOf<String, TextLayoutResult>() }
+  val arrowHeadPath = remember { Path() }
+  val freehandPath = remember { Path() }
   var cachedNumSpValue by remember { mutableStateOf(-1) }
+  var cachedNameSpValue by remember { mutableStateOf(-1) }
 
   val latestPlayers by rememberUpdatedState(players)
   val latestBallX by rememberUpdatedState(ballX)
@@ -108,6 +117,8 @@ fun RugbyPitchCanvas(
   val latestArrows by rememberUpdatedState(arrows)
   val latestArrowDrawMode by rememberUpdatedState(arrowDrawMode)
   val latestArrowAnchorId by rememberUpdatedState(arrowAnchorJerseyId)
+  val latestFreehandStrokes by rememberUpdatedState(freehandStrokes)
+  val latestFreehandDrawMode by rememberUpdatedState(freehandDrawMode)
   val latestLocalOverride by rememberUpdatedState(localOverride)
   val latestOnBallMoved by rememberUpdatedState(onBallMoved)
   val latestOnPassBallToPlayer by rememberUpdatedState(onPassBallToPlayer)
@@ -115,6 +126,7 @@ fun RugbyPitchCanvas(
   val latestOnCoachDrag by rememberUpdatedState(onCoachDragPlayer)
   val latestOnCoachArrowTap by rememberUpdatedState(onCoachArrowTap)
   val latestOnCreateCustomArrow by rememberUpdatedState(onCreateCustomArrow)
+  val latestOnCreateFreehandStroke by rememberUpdatedState(onCreateFreehandStroke)
 
   // Interpolated render state for smooth rendering (only triggers redraws when positions actually change)
   val renderPositions = remember { mutableStateMapOf<String, Pair<Double, Double>>() }
@@ -128,6 +140,7 @@ fun RugbyPitchCanvas(
   var arrowDragStart by remember { mutableStateOf<Pair<Double, Double>?>(null) }
   var arrowDragCurrent by remember { mutableStateOf<Pair<Double, Double>?>(null) }
   var arrowDragStartJersey by remember { mutableStateOf<String?>(null) }
+  var liveFreehandPoints by remember { mutableStateOf<List<Pair<Double, Double>>>(emptyList()) }
 
   // Framerate-independent smoothing loop for local running, remote sync, and ball flight
   LaunchedEffect(Unit) {
@@ -158,11 +171,11 @@ fun RugbyPitchCanvas(
           val isLocalOv = ov != null && ov.first == id
           val targetX: Double
           val targetY: Double
-          if (isCoachDragging) {
-            targetX = dragPos!!.first
+          if (dragging is DragTarget.Player && dragging.jerseyId == id && dragPos != null) {
+            targetX = dragPos.first
             targetY = dragPos.second
-          } else if (isLocalOv) {
-            targetX = ov!!.second
+          } else if (ov != null && ov.first == id) {
+            targetX = ov.second
             targetY = ov.third
           } else {
             targetX = p.x
@@ -342,6 +355,11 @@ fun RugbyPitchCanvas(
             onDragStart = { startOffset ->
               if (latestMode == PitchMode.REPLAY || !latestIsCoach) return@detectDragGestures
 
+              if (latestIsCoach && latestFreehandDrawMode) {
+                liveFreehandPoints = listOf(offsetToPitch(startOffset))
+                return@detectDragGestures
+              }
+
               if (latestArrowDrawMode) {
                 val startCoords = offsetToPitch(startOffset)
                 arrowDragStart = startCoords
@@ -374,6 +392,17 @@ fun RugbyPitchCanvas(
               }
             },
             onDrag = { change, _ ->
+              if (liveFreehandPoints.isNotEmpty()) {
+                change.consume()
+                val pt = offsetToPitch(change.position)
+                val last = liveFreehandPoints.last()
+                if (hypot(pt.first - last.first, pt.second - last.second) >= 0.008 &&
+                  liveFreehandPoints.size < 200
+                ) {
+                  liveFreehandPoints = liveFreehandPoints + pt
+                }
+                return@detectDragGestures
+              }
               if (arrowDragStart != null) {
                 change.consume()
                 arrowDragCurrent = offsetToPitch(change.position)
@@ -393,6 +422,14 @@ fun RugbyPitchCanvas(
               }
             },
             onDragEnd = {
+              if (liveFreehandPoints.isNotEmpty()) {
+                val captured = downsampleStrokePoints(liveFreehandPoints, FormationPresets.MAX_POINTS_PER_STROKE)
+                liveFreehandPoints = emptyList()
+                if (captured.size >= 2) {
+                  latestOnCreateFreehandStroke(captured)
+                }
+                return@detectDragGestures
+              }
               val dragStart = arrowDragStart
               val dragEnd = arrowDragCurrent
               if (dragStart != null && dragEnd != null) {
@@ -432,6 +469,7 @@ fun RugbyPitchCanvas(
               localCoachDragPos = null
             },
             onDragCancel = {
+              liveFreehandPoints = emptyList()
               arrowDragStart = null
               arrowDragCurrent = null
               arrowDragStartJersey = null
@@ -530,7 +568,14 @@ fun RugbyPitchCanvas(
       cachedNumSpValue = numSpInt
     }
     val numSp = numSpInt.sp
-    val nameSp = (radius * 0.36f).coerceIn(7f, 12f).roundToInt().sp
+    val nameSpInt = (radius * 0.36f).coerceIn(7f, 12f).roundToInt()
+    if (cachedNameSpValue != nameSpInt) {
+      nameLayoutCache.clear()
+      cachedNameSpValue = nameSpInt
+    } else if (nameLayoutCache.size > 48) {
+      nameLayoutCache.clear()
+    }
+    val nameSp = nameSpInt.sp
 
     // Coach-drawn tactical running arrows (underneath jersey circles for clean readability)
     val arrowStrokePx = (min(pw, ph) * 0.011f).coerceIn(4f, 8f)
@@ -551,6 +596,7 @@ fun RugbyPitchCanvas(
         color = arrowColor,
         strokePx = arrowStrokePx,
         dashEffect = null,
+        headPath = arrowHeadPath,
       )
     }
 
@@ -568,6 +614,42 @@ fun RugbyPitchCanvas(
         color = SkyBluePrimary,
         strokePx = arrowStrokePx,
         dashEffect = previewDashEffect,
+        headPath = arrowHeadPath,
+      )
+    }
+
+    // Coach freehand telestrator lines
+    val freehandStrokePx = (min(pw, ph) * 0.010f).coerceIn(3.5f, 7.5f)
+    for (stroke in latestFreehandStrokes) {
+      val strokeColor =
+        when (stroke.colorKey) {
+          "light_blue" -> HomeJerseyLightBlue
+          "red" -> ErrorCoral
+          "white" -> PureWhite
+          else -> ActiveTeammateGold
+        }
+      drawFreehandStroke(
+        xs = stroke.pointsX,
+        ys = stroke.pointsY,
+        ox = ox,
+        oy = oy,
+        pw = pw,
+        ph = ph,
+        color = strokeColor,
+        strokePx = freehandStrokePx,
+        path = freehandPath,
+      )
+    }
+    if (liveFreehandPoints.size >= 2) {
+      drawFreehandStrokePairs(
+        points = liveFreehandPoints,
+        ox = ox,
+        oy = oy,
+        pw = pw,
+        ph = ph,
+        color = ActiveTeammateGold,
+        strokePx = freehandStrokePx,
+        path = freehandPath,
       )
     }
 
@@ -657,10 +739,12 @@ fun RugbyPitchCanvas(
 
       if (p.ownerName.isNotBlank()) {
         val nameLayout =
-          textMeasurer.measure(
-            text = p.ownerName,
-            style = TextStyle(color = PureWhite, fontSize = nameSp, fontWeight = FontWeight.SemiBold),
-          )
+          nameLayoutCache.getOrPut(p.ownerName) {
+            textMeasurer.measure(
+              text = p.ownerName,
+              style = TextStyle(color = PureWhite, fontSize = nameSp, fontWeight = FontWeight.SemiBold),
+            )
+          }
         drawText(
           textLayoutResult = nameLayout,
           topLeft = Offset(px - nameLayout.size.width / 2f, py + radius + 3f),
@@ -695,6 +779,7 @@ private fun DrawScope.drawTacticalArrow(
   color: Color,
   strokePx: Float,
   dashEffect: PathEffect?,
+  headPath: Path,
 ) {
   val dx = end.x - start.x
   val dy = end.y - start.y
@@ -743,14 +828,108 @@ private fun DrawScope.drawTacticalArrow(
       end.y - headLength * sin(angle + headHalfAngle),
     )
 
-  val headPath =
-    Path().apply {
-      moveTo(end.x, end.y)
-      lineTo(wing1.x, wing1.y)
-      lineTo(wing2.x, wing2.y)
-      close()
-    }
+  headPath.reset()
+  headPath.moveTo(end.x, end.y)
+  headPath.lineTo(wing1.x, wing1.y)
+  headPath.lineTo(wing2.x, wing2.y)
+  headPath.close()
 
   drawPath(path = headPath, color = color, style = Fill)
   drawPath(path = headPath, color = Navy950, style = Stroke(width = 2.2f))
+}
+
+private fun DrawScope.drawFreehandStroke(
+  xs: List<Double>,
+  ys: List<Double>,
+  ox: Float,
+  oy: Float,
+  pw: Float,
+  ph: Float,
+  color: Color,
+  strokePx: Float,
+  path: Path,
+) {
+  val count = minOf(xs.size, ys.size)
+  if (count < 2) return
+  path.reset()
+  var prevX = ox + xs[0].toFloat() * pw
+  var prevY = oy + ys[0].toFloat() * ph
+  path.moveTo(prevX, prevY)
+  for (i in 1 until count) {
+    val curX = ox + xs[i].toFloat() * pw
+    val curY = oy + ys[i].toFloat() * ph
+    if (i == count - 1) {
+      path.lineTo(curX, curY)
+    } else {
+      val midX = (prevX + curX) / 2f
+      val midY = (prevY + curY) / 2f
+      path.quadraticTo(prevX, prevY, midX, midY)
+    }
+    prevX = curX
+    prevY = curY
+  }
+  drawPath(
+    path = path,
+    color = Navy950.copy(alpha = 0.78f),
+    style = Stroke(width = strokePx + 3.5f, cap = StrokeCap.Round, join = StrokeJoin.Round),
+  )
+  drawPath(
+    path = path,
+    color = color,
+    style = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round),
+  )
+}
+
+private fun DrawScope.drawFreehandStrokePairs(
+  points: List<Pair<Double, Double>>,
+  ox: Float,
+  oy: Float,
+  pw: Float,
+  ph: Float,
+  color: Color,
+  strokePx: Float,
+  path: Path,
+) {
+  if (points.size < 2) return
+  path.reset()
+  var prevX = ox + points[0].first.toFloat() * pw
+  var prevY = oy + points[0].second.toFloat() * ph
+  path.moveTo(prevX, prevY)
+  for (i in 1 until points.size) {
+    val curX = ox + points[i].first.toFloat() * pw
+    val curY = oy + points[i].second.toFloat() * ph
+    if (i == points.lastIndex) {
+      path.lineTo(curX, curY)
+    } else {
+      val midX = (prevX + curX) / 2f
+      val midY = (prevY + curY) / 2f
+      path.quadraticTo(prevX, prevY, midX, midY)
+    }
+    prevX = curX
+    prevY = curY
+  }
+  drawPath(
+    path = path,
+    color = Navy950.copy(alpha = 0.78f),
+    style = Stroke(width = strokePx + 3.5f, cap = StrokeCap.Round, join = StrokeJoin.Round),
+  )
+  drawPath(
+    path = path,
+    color = color,
+    style = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round),
+  )
+}
+
+private fun downsampleStrokePoints(
+  points: List<Pair<Double, Double>>,
+  maxPoints: Int,
+): List<Pair<Double, Double>> {
+  if (points.size <= maxPoints) return points
+  val result = ArrayList<Pair<Double, Double>>(maxPoints)
+  val step = (points.size - 1).toDouble() / (maxPoints - 1).coerceAtLeast(1)
+  for (i in 0 until maxPoints) {
+    val idx = (i * step).roundToInt().coerceIn(0, points.lastIndex)
+    result.add(points[idx])
+  }
+  return result
 }

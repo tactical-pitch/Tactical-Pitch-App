@@ -27,6 +27,7 @@ data class WebSocketTickState(
   val mode: PitchMode = PitchMode.LIVE,
   val teamMode: SessionTeamMode = SessionTeamMode.TWO_TEAMS,
   val playersPerTeam: Int = FormationPresets.MAX_PLAYERS_PER_TEAM,
+  val muteAll: Boolean = false,
   val recording: Boolean = false,
   val ballX: Double = 0.5,
   val ballY: Double = 0.5,
@@ -213,6 +214,7 @@ class WebSocketTacticalClient {
         FormationPresets.sanitizePlayersPerTeam(
           stateObj.optInt("playersPerTeam", FormationPresets.MAX_PLAYERS_PER_TEAM)
         ),
+      muteAll = stateObj.optBoolean("muteAll", false),
       recording = stateObj.optBoolean("recording", false),
       ballX = ballObj?.optDouble("x", 0.5) ?: 0.5,
       ballY = ballObj?.optDouble("y", 0.5) ?: 0.5,

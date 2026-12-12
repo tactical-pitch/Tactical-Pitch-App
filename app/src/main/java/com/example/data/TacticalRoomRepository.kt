@@ -1,6 +1,7 @@
 package com.example.data
 
 import android.content.Context
+import android.util.Log
 import com.example.R
 import com.example.audio.ImaAdpcmCodec
 import com.example.model.FieldZone
@@ -14,6 +15,7 @@ import com.example.model.RoomPlayer
 import com.example.model.SessionTeamMode
 import com.example.model.TacticalArrow
 import com.example.model.TacticalRoom
+import com.example.model.TacticalStroke
 import com.example.model.UserRole
 import com.example.model.VoiceStream
 import com.google.firebase.Firebase
@@ -25,11 +27,13 @@ import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.tasks.await
 
 data class JoinRoomResult(
@@ -52,33 +56,15 @@ class TacticalRoomRepository(
     auth.currentUser?.uid
       ?: throw IllegalStateException("User must be signed in with Google before accessing Firestore.")
 
-  fun observeRecentRooms(uid: String): Flow<List<TacticalRoom>> = flow {
-    val activeUid = requireUserId()
-    check(activeUid == uid) { "Signed-in user changed; refusing cross-user query." }
-    val path = "rooms"
-    emitAll(
-      db.collection(path)
-        .whereArrayContains("memberUids", uid)
-        .snapshots()
-        .map { snapshot ->
-          snapshot
-            .toObjects(TacticalRoom::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-            .sortedByDescending { it.updatedAt?.seconds ?: 0L }
-            .take(8)
-        }
-        .catch { error ->
-          val firestoreError =
-            generateSequence(error) { it.cause }
-              .filterIsInstance<FirebaseFirestoreException>()
-              .firstOrNull()
-          if (firestoreError == null && error is CancellationException) throw error
-          val toLog = firestoreError ?: (error as? Exception)
-          if (toLog != null && auth.currentUser?.uid == uid) {
-            handleFirestoreError(toLog, OperationType.LIST, path)
-          }
-          throw error
-        }
-    )
+  private fun isTransientRetryable(error: Throwable, expectedUid: String): Boolean {
+    if (error is CancellationException) return false
+    if (auth.currentUser?.uid != expectedUid) return false
+    val firestoreCode =
+      generateSequence(error) { it.cause }
+        .filterIsInstance<FirebaseFirestoreException>()
+        .firstOrNull()
+        ?.code
+    return firestoreCode != FirebaseFirestoreException.Code.PERMISSION_DENIED
   }
 
   fun observeRoom(roomPin: String): Flow<TacticalRoom?> = flow {
@@ -91,7 +77,13 @@ class TacticalRoomRepository(
         .snapshots()
         .map { snapshot ->
           if (!snapshot.exists()) null
-          else snapshot.toObject(TacticalRoom::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+          else {
+            runCatching {
+              snapshot.toObject(TacticalRoom::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            }.onFailure { err ->
+              Log.w(TAG, "Skipping malformed room snapshot $pin", err)
+            }.getOrNull()
+          }
         }
         .catch { error ->
           val firestoreError =
@@ -106,6 +98,14 @@ class TacticalRoomRepository(
           throw error
         }
     )
+  }.retryWhen { error, attempt ->
+    val uid = auth.currentUser?.uid
+    if (uid != null && isTransientRetryable(error, uid)) {
+      delay((1000L * (attempt + 1)).coerceAtMost(5000L))
+      true
+    } else {
+      false
+    }
   }
 
   fun observePlayers(roomPin: String, uid: String): Flow<List<RoomPlayer>> = flow {
@@ -120,7 +120,11 @@ class TacticalRoomRepository(
         .whereArrayContains("memberUids", uid)
         .snapshots()
         .map { snapshot ->
-          snapshot.toObjects(RoomPlayer::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+          snapshot.documents.mapNotNull { doc ->
+            runCatching {
+              doc.toObject(RoomPlayer::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            }.getOrNull()
+          }
         }
         .catch { error ->
           val firestoreError =
@@ -135,6 +139,13 @@ class TacticalRoomRepository(
           throw error
         }
     )
+  }.retryWhen { error, attempt ->
+    if (isTransientRetryable(error, uid)) {
+      delay((1000L * (attempt + 1)).coerceAtMost(5000L))
+      true
+    } else {
+      false
+    }
   }
 
   fun observeReplaySync(roomPin: String): Flow<ReplaySyncFrame?> = flow {
@@ -149,7 +160,11 @@ class TacticalRoomRepository(
         .snapshots()
         .map { snapshot ->
           if (!snapshot.exists()) null
-          else snapshot.toObject(ReplaySyncFrame::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+          else {
+            runCatching {
+              snapshot.toObject(ReplaySyncFrame::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            }.getOrNull()
+          }
         }
         .catch { error ->
           val firestoreError =
@@ -164,6 +179,14 @@ class TacticalRoomRepository(
           throw error
         }
     )
+  }.retryWhen { error, attempt ->
+    val uid = auth.currentUser?.uid
+    if (uid != null && isTransientRetryable(error, uid)) {
+      delay((1000L * (attempt + 1)).coerceAtMost(5000L))
+      true
+    } else {
+      false
+    }
   }
 
   fun observeVoiceStreams(roomPin: String, uid: String): Flow<List<VoiceStream>> = flow {
@@ -178,7 +201,11 @@ class TacticalRoomRepository(
         .whereArrayContains("memberUids", uid)
         .snapshots()
         .map { snapshot ->
-          snapshot.toObjects(VoiceStream::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+          snapshot.documents.mapNotNull { doc ->
+            runCatching {
+              doc.toObject(VoiceStream::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            }.getOrNull()
+          }
         }
         .catch { error ->
           val firestoreError =
@@ -193,6 +220,13 @@ class TacticalRoomRepository(
           throw error
         }
     )
+  }.retryWhen { error, attempt ->
+    if (isTransientRetryable(error, uid)) {
+      delay((1000L * (attempt + 1)).coerceAtMost(5000L))
+      true
+    } else {
+      false
+    }
   }
 
   suspend fun joinOrCreateRoom(
@@ -246,11 +280,13 @@ class TacticalRoomRepository(
             "lineoutSize" to LineoutSize.SEVEN_MAN.name,
             "teamMode" to SessionTeamMode.TWO_TEAMS.name,
             "playersPerTeam" to FormationPresets.MAX_PLAYERS_PER_TEAM.toLong(),
+            "muteAll" to false,
             "recording" to false,
             "ballX" to initial.ballX,
             "ballY" to initial.ballY,
             "ballCarrierJerseyId" to "",
             "arrows" to emptyList<Map<String, Any>>(),
+            "freehandStrokes" to emptyList<Map<String, Any>>(),
             "replayCount" to 0L,
             "replayIndex" to 0L,
             "replayPlaying" to false,
@@ -623,6 +659,7 @@ class TacticalRoomRepository(
           "ballY" to preset.ballY,
           "ballCarrierJerseyId" to "",
           "arrows" to emptyList<Map<String, Any>>(),
+          "freehandStrokes" to emptyList<Map<String, Any>>(),
           "replayCount" to 0L,
           "replayIndex" to 0L,
           "replayPlaying" to false,
@@ -846,6 +883,63 @@ class TacticalRoomRepository(
     }
   }
 
+  suspend fun saveFreehandStrokes(roomPin: String, strokes: List<TacticalStroke>): Result<Unit> {
+    val pin = FormationPresets.sanitizePin(roomPin)
+    val roomRef = db.collection("rooms").document(pin)
+    return try {
+      requireUserId()
+      val serialized =
+        strokes
+          .mapNotNull { FormationPresets.sanitizeStroke(it) }
+          .takeLast(FormationPresets.MAX_FREEHAND_STROKES)
+          .map { clean ->
+            mapOf(
+              "id" to clean.id,
+              "pointsX" to clean.pointsX,
+              "pointsY" to clean.pointsY,
+              "colorKey" to clean.colorKey,
+            )
+          }
+      roomRef
+        .update(
+          mapOf(
+            "freehandStrokes" to serialized,
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+        )
+        .await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, roomRef.path)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun clearDrawings(roomPin: String): Result<Unit> {
+    val pin = FormationPresets.sanitizePin(roomPin)
+    val roomRef = db.collection("rooms").document(pin)
+    return try {
+      requireUserId()
+      roomRef
+        .update(
+          mapOf(
+            "arrows" to emptyList<Map<String, Any>>(),
+            "freehandStrokes" to emptyList<Map<String, Any>>(),
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+        )
+        .await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, roomRef.path)
+      Result.failure(e)
+    }
+  }
+
   suspend fun publishVoiceChunk(
     roomPin: String,
     speakerName: String,
@@ -860,7 +954,7 @@ class TacticalRoomRepository(
       val uid = requireUserId()
       val safeJersey =
         if (jerseyId in FormationPresets.ALL_JERSEY_IDS) jerseyId else FormationPresets.OBSERVER_JERSEY
-      val safeMembers = (memberUids + uid).distinct().take(60)
+      val safeMembers = (listOf(uid) + memberUids).distinct().take(60)
       val payload =
         mapOf(
           "speakerUid" to uid,
@@ -959,5 +1053,9 @@ class TacticalRoomRepository(
     } catch (e: Exception) {
       Result.failure(e)
     }
+  }
+
+  private companion object {
+    const val TAG = "TacticalRoomRepository"
   }
 }

@@ -46,6 +46,7 @@ import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.CastConnected
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Draw
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Group
@@ -58,6 +59,7 @@ import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.SportsRugby
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
@@ -70,12 +72,14 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.compose.ui.Alignment
@@ -104,9 +108,12 @@ import com.example.model.LineoutSize
 import com.example.model.PitchMode
 import com.example.model.SessionTeamMode
 import com.example.ui.components.CastToTvDialog
+import com.example.ui.components.OldSchoolPauseOverlay
 import com.example.ui.components.RugbyPitchCanvas
 import com.example.ui.components.TvBroadcastPitchView
 import com.example.ui.components.VirtualThumbstick
+import com.example.ui.theme.ActiveTeammateGold
+import com.example.ui.theme.AwayJerseyRed
 import com.example.ui.theme.Navy600
 import com.example.ui.theme.Navy700
 import com.example.ui.theme.Navy800
@@ -131,6 +138,7 @@ fun PitchScreen(
   onJoystickChanged: (Double, Double, Boolean) -> Unit,
   onForceResetStick: () -> Unit,
   onTogglePause: () -> Unit,
+  onToggleMuteAll: () -> Unit,
   onToggleRecord: () -> Unit,
   onToggleReplayMode: () -> Unit,
   onToggleReplayPlay: () -> Unit,
@@ -143,19 +151,26 @@ fun PitchScreen(
   onToggleArrowDrawMode: () -> Unit,
   onCoachArrowFieldTap: (Double, Double, String?) -> Unit,
   onCreateCustomArrow: (Double, Double, Double, Double, String?) -> Unit,
-  onUndoArrow: () -> Unit,
-  onClearArrows: () -> Unit,
+  onToggleFreehandDrawMode: () -> Unit,
+  onCreateFreehandStroke: (List<Pair<Double, Double>>) -> Unit,
+  onUndoDrawing: () -> Unit,
+  onClearDrawings: () -> Unit,
   onLeaveRoom: () -> Unit,
 ) {
   val tvCastController = rememberTvCastController(state)
   var showCastDialog by remember { mutableStateOf(false) }
   var tvMirrorMode by remember { mutableStateOf(false) }
+  var showLeaveConfirmDialog by remember { mutableStateOf(false) }
+
+  val latestMicEnabled by rememberUpdatedState(state.micEnabled)
+  val latestOnSetMicEnabled by rememberUpdatedState(onSetMicEnabled)
 
   BackHandler {
-    if (tvMirrorMode) {
-      tvMirrorMode = false
-    } else {
-      onLeaveRoom()
+    when {
+      tvMirrorMode -> tvMirrorMode = false
+      showCastDialog -> showCastDialog = false
+      showLeaveConfirmDialog -> showLeaveConfirmDialog = false
+      else -> showLeaveConfirmDialog = true
     }
   }
 
@@ -181,11 +196,14 @@ fun PitchScreen(
     }
   }
 
-  // Reset thumbstick automatically on app background / pause
+  // Reset thumbstick automatically and pause active mic cleanly on backgrounding
   DisposableEffect(lifecycleOwner) {
     val observer = LifecycleEventObserver { _, event ->
       if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
         onForceResetStick()
+      }
+      if (event == Lifecycle.Event.ON_STOP && latestMicEnabled) {
+        latestOnSetMicEnabled(false)
       }
     }
     lifecycleOwner.lifecycle.addObserver(observer)
@@ -249,6 +267,13 @@ fun PitchScreen(
           textColor = if (state.isCoach) SkyBlueLight else PureWhite,
         )
 
+        if (state.muteAll) {
+          HudBadge(
+            text = stringResource(R.string.muted_by_coach_badge),
+            textColor = AwayJerseyRed,
+          )
+        }
+
         JerseyDropdown(
           myJerseyId = state.myJerseyId,
           players = state.players,
@@ -298,17 +323,38 @@ fun PitchScreen(
 
         // Squad Mic Accessibility Toggle
         val micDesc = stringResource(R.string.mic_accessibility_desc)
+        val isPlayerMutedByCoach = !state.isCoach && state.muteAll
         val micLabel =
-          if (state.micEnabled) stringResource(R.string.mic_on)
-          else stringResource(R.string.mic_off)
+          when {
+            isPlayerMutedByCoach -> stringResource(R.string.mic_muted_by_coach)
+            state.micEnabled -> stringResource(R.string.mic_on)
+            else -> stringResource(R.string.mic_off)
+          }
         HudButton(
           label = micLabel,
-          icon = if (state.micEnabled) Icons.Filled.Mic else Icons.Filled.MicOff,
-          containerColor = if (state.micEnabled) SkyBluePrimary else Navy900,
-          contentColor = if (state.micEnabled) Navy950 else PureWhite,
-          borderColor = if (state.micEnabled) SkyBluePrimary else Navy600,
+          icon = if (state.micEnabled && !isPlayerMutedByCoach) Icons.Filled.Mic else Icons.Filled.MicOff,
+          containerColor =
+            when {
+              isPlayerMutedByCoach -> AwayJerseyRed.copy(alpha = 0.20f)
+              state.micEnabled -> SkyBluePrimary
+              else -> Navy900
+            },
+          contentColor =
+            when {
+              isPlayerMutedByCoach -> AwayJerseyRed
+              state.micEnabled -> Navy950
+              else -> PureWhite
+            },
+          borderColor =
+            when {
+              isPlayerMutedByCoach -> AwayJerseyRed
+              state.micEnabled -> SkyBluePrimary
+              else -> Navy600
+            },
           onClick = {
-            if (state.micEnabled) {
+            if (isPlayerMutedByCoach) {
+              onSetMicEnabled(true)
+            } else if (state.micEnabled) {
               onSetMicEnabled(false)
             } else if (
               ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
@@ -393,9 +439,9 @@ fun PitchScreen(
           testTag = "cast_tv_button",
         )
 
-        // Leave Room
+        // Leave Room (opens quick confirmation to guard against accidental edge taps)
         IconButton(
-          onClick = onLeaveRoom,
+          onClick = { showLeaveConfirmDialog = true },
           modifier = Modifier.size(48.dp).testTag("leave_room_button"),
         ) {
           Icon(
@@ -417,11 +463,23 @@ fun PitchScreen(
             label = if (state.mode == PitchMode.PAUSED) "Resume" else "Pause",
             icon = if (state.mode == PitchMode.PAUSED) Icons.Filled.PlayArrow else Icons.Filled.Pause,
             enabled = state.mode != PitchMode.REPLAY,
-            containerColor = if (state.mode == PitchMode.PAUSED) SkyBluePrimary else Navy900,
+            containerColor = if (state.mode == PitchMode.PAUSED) ActiveTeammateGold else Navy900,
             contentColor = if (state.mode == PitchMode.PAUSED) Navy950 else PureWhite,
-            borderColor = if (state.mode == PitchMode.PAUSED) SkyBluePrimary else Navy600,
+            borderColor = if (state.mode == PitchMode.PAUSED) ActiveTeammateGold else Navy600,
             onClick = onTogglePause,
             testTag = "coach_pause_button",
+          )
+
+          HudButton(
+            label =
+              if (state.muteAll) stringResource(R.string.mute_all_on)
+              else stringResource(R.string.mute_all_off),
+            icon = if (state.muteAll) Icons.Filled.MicOff else Icons.Filled.Mic,
+            containerColor = if (state.muteAll) AwayJerseyRed else Navy900,
+            contentColor = PureWhite,
+            borderColor = if (state.muteAll) AwayJerseyRed else Navy600,
+            onClick = onToggleMuteAll,
+            testTag = "coach_mute_all_button",
           )
 
           HudButton(
@@ -535,6 +593,19 @@ fun PitchScreen(
 
           HudButton(
             label =
+              if (state.freehandDrawMode) stringResource(R.string.freehand_pen_on)
+              else stringResource(R.string.freehand_pen_off),
+            icon = Icons.Filled.Edit,
+            enabled = state.mode != PitchMode.REPLAY,
+            containerColor = if (state.freehandDrawMode) ActiveTeammateGold else Navy900,
+            contentColor = if (state.freehandDrawMode) Navy950 else PureWhite,
+            borderColor = if (state.freehandDrawMode) ActiveTeammateGold else Navy600,
+            onClick = onToggleFreehandDrawMode,
+            testTag = "coach_freehand_draw_button",
+          )
+
+          HudButton(
+            label =
               if (state.arrowDrawMode) stringResource(R.string.draw_arrows_on)
               else stringResource(R.string.draw_arrows_off),
             icon = Icons.Filled.Draw,
@@ -546,18 +617,18 @@ fun PitchScreen(
             testTag = "coach_draw_arrows_button",
           )
 
-          if (state.arrows.isNotEmpty()) {
+          if (state.arrows.isNotEmpty() || state.freehandStrokes.isNotEmpty()) {
             HudButton(
               label = stringResource(R.string.undo_arrow),
               icon = Icons.AutoMirrored.Filled.Undo,
-              onClick = onUndoArrow,
+              onClick = onUndoDrawing,
               testTag = "coach_undo_arrow_button",
             )
 
             HudButton(
               label = stringResource(R.string.clear_arrows),
               icon = Icons.Filled.DeleteSweep,
-              onClick = onClearArrows,
+              onClick = onClearDrawings,
               testTag = "coach_clear_arrows_button",
             )
           }
@@ -623,6 +694,8 @@ fun PitchScreen(
         arrows = state.arrows,
         arrowDrawMode = state.arrowDrawMode,
         arrowAnchorJerseyId = state.arrowAnchorJerseyId,
+        freehandStrokes = state.freehandStrokes,
+        freehandDrawMode = state.freehandDrawMode,
         localOverride = state.localOverride,
         onBallMoved = onBallMoved,
         onPassBallToPlayer = onPassBallToPlayer,
@@ -630,15 +703,27 @@ fun PitchScreen(
         onCoachDragPlayer = onCoachDragPlayer,
         onCoachArrowTap = onCoachArrowFieldTap,
         onCreateCustomArrow = onCreateCustomArrow,
+        onCreateFreehandStroke = onCreateFreehandStroke,
         modifier = Modifier.fillMaxSize(),
       )
+
+      // Old-School Flashing PAUSE Overlay (touch-passthrough so Coach can draw anywhere underneath)
+      if (state.mode == PitchMode.PAUSED) {
+        OldSchoolPauseOverlay(
+          muteAll = state.muteAll,
+          isCoach = state.isCoach,
+          modifier = Modifier.align(Alignment.TopCenter).padding(top = 12.dp),
+        )
+      }
 
       // Toast Banner
       androidx.compose.animation.AnimatedVisibility(
         visible = !state.toastMessage.isNullOrBlank(),
         enter = fadeIn(),
         exit = fadeOut(),
-        modifier = Modifier.align(Alignment.TopCenter).padding(top = 12.dp),
+        modifier =
+          Modifier.align(Alignment.TopCenter)
+            .padding(top = if (state.mode == PitchMode.PAUSED) 84.dp else 12.dp),
       ) {
         Surface(
           color = Navy900.copy(alpha = 0.96f),
@@ -688,6 +773,37 @@ fun PitchScreen(
           tvCastController.openSystemCastSettings()
         },
         onDismiss = { showCastDialog = false },
+      )
+    }
+
+    if (showLeaveConfirmDialog) {
+      AlertDialog(
+        onDismissRequest = { showLeaveConfirmDialog = false },
+        containerColor = Navy800,
+        titleContentColor = PureWhite,
+        textContentColor = SkyBlueMuted,
+        title = { Text(text = stringResource(R.string.leave_room_confirm_title)) },
+        text = { Text(text = stringResource(R.string.leave_room_confirm_body)) },
+        confirmButton = {
+          Button(
+            onClick = {
+              showLeaveConfirmDialog = false
+              onLeaveRoom()
+            },
+            colors = ButtonDefaults.buttonColors(containerColor = AwayJerseyRed, contentColor = PureWhite),
+            modifier = Modifier.testTag("confirm_leave_room_button"),
+          ) {
+            Text(stringResource(R.string.leave_room_confirm_exit))
+          }
+        },
+        dismissButton = {
+          TextButton(
+            onClick = { showLeaveConfirmDialog = false },
+            modifier = Modifier.testTag("cancel_leave_room_button"),
+          ) {
+            Text(stringResource(R.string.leave_room_confirm_stay), color = SkyBluePrimary)
+          }
+        },
       )
     }
   }

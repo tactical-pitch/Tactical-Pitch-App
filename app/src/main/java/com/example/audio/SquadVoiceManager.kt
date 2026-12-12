@@ -18,17 +18,23 @@ import android.util.Base64
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.example.model.VoiceStream
-import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Manages real-time squad voice capture (AudioRecord + AcousticEchoCanceler + NoiseSuppressor + IMA-ADPCM)
  * and multi-speaker AudioTrack playback inside a Tactical Pitch room.
- * Hardened against Huawei/EMUI/HarmonyOS audio HAL init failures, routing locks, and concurrent release races.
+ *
+ * All native AudioRecord calls execute exclusively on a single dedicated capture thread (with non-blocking reads)
+ * and all native AudioTrack calls execute exclusively on a single dedicated playback thread, preventing native
+ * audio HAL deadlocks, Main-thread ANRs, and concurrent stop/release crashes across Huawei/Samsung/Pixel devices.
  */
 class SquadVoiceManager(
   context: Context,
@@ -40,45 +46,56 @@ class SquadVoiceManager(
   private val audioManager =
     runCatching { appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }.getOrNull()
 
-  private val recorderLock = Any()
-  private var captureJob: Job? = null
-  private var activeRecorder: AudioRecord? = null
-  private var echoCanceler: AcousticEchoCanceler? = null
-  private var noiseSuppressor: NoiseSuppressor? = null
+  private val captureDispatcher =
+    Executors.newSingleThreadExecutor { r ->
+      Thread(r, "SquadVoiceCapture").apply { isDaemon = true }
+    }.asCoroutineDispatcher()
 
+  private val playbackDispatcher =
+    Executors.newSingleThreadExecutor { r ->
+      Thread(r, "SquadVoicePlayback").apply { isDaemon = true }
+    }.asCoroutineDispatcher()
+
+  private var captureJob: Job? = null
+
+  // Accessed exclusively on playbackDispatcher
   private data class SpeakerTrack(
     val track: AudioTrack,
-    val lock: Any = Any(),
-    @Volatile var released: Boolean = false,
-    @Volatile var lastSeq: Long = -1L,
+    var lastSeq: Long = -1L,
   )
 
-  private val playbackTracks = ConcurrentHashMap<String, SpeakerTrack>()
+  private val playbackTracks = HashMap<String, SpeakerTrack>()
+  private var lastRoutingNeedsComm: Boolean? = null
 
   @Volatile private var soundEnabled: Boolean = true
   @Volatile private var micEnabled: Boolean = false
+  @Volatile private var isShutDown: Boolean = false
 
   fun hasRecordPermission(): Boolean =
     ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) ==
       PackageManager.PERMISSION_GRANTED
 
   fun setSoundEnabled(enabled: Boolean) {
+    if (isShutDown) return
     soundEnabled = enabled
-    if (!enabled) {
-      releaseAllPlaybackTracks()
+    scope.launch(playbackDispatcher) {
+      if (!enabled) {
+        releaseAllPlaybackTracksOnPlaybackThread()
+      }
+      updateAudioRoutingLocked()
     }
-    updateAudioRouting()
   }
 
   @SuppressLint("MissingPermission")
   fun startCapture(): Boolean {
+    if (isShutDown) return false
     if (!hasRecordPermission()) {
       onMicStatusError("Microphone permission is required to talk to teammates.")
       return false
     }
     if (captureJob?.isActive == true) {
       micEnabled = true
-      updateAudioRouting()
+      scope.launch(playbackDispatcher) { updateAudioRoutingLocked() }
       return true
     }
 
@@ -101,66 +118,79 @@ class SquadVoiceManager(
     val chunkSamples = CHUNK_SAMPLES
     val bufferBytes = maxOf(minBufBytes * 2, chunkSamples * 4)
 
-    val recorder = createInitializedRecorder(bufferBytes)
-    if (recorder == null) {
-      onMicStatusError("Microphone hardware is unavailable.")
-      return false
-    }
-
-    try {
-      runCatching {
-        if (AcousticEchoCanceler.isAvailable()) {
-          echoCanceler = AcousticEchoCanceler.create(recorder.audioSessionId)?.apply { enabled = true }
-        }
-      }
-      runCatching {
-        if (NoiseSuppressor.isAvailable()) {
-          noiseSuppressor = NoiseSuppressor.create(recorder.audioSessionId)?.apply { enabled = true }
-        }
-      }
-      recorder.startRecording()
-    } catch (e: Throwable) {
-      Log.w(TAG, "AudioRecord failed to start", e)
-      releaseRecorderResources(recorder)
-      onMicStatusError("Could not start microphone capture.")
-      return false
-    }
-
-    synchronized(recorderLock) {
-      activeRecorder = recorder
-    }
     micEnabled = true
-    updateAudioRouting()
+    scope.launch(playbackDispatcher) { updateAudioRoutingLocked() }
 
     captureJob =
-      scope.launch(Dispatchers.IO) {
+      scope.launch(captureDispatcher) {
+        var recorder: AudioRecord? = null
+        var echoCanceler: AcousticEchoCanceler? = null
+        var noiseSuppressor: NoiseSuppressor? = null
         val chunkBuffer = ShortArray(chunkSamples)
         var silentChunks = 0
         var lastSpeakingSent = false
 
         try {
-          while (isActive && micEnabled) {
+          recorder = createInitializedRecorder(bufferBytes)
+          if (recorder == null) {
+            micEnabled = false
+            onMicStatusError("Microphone hardware is unavailable.")
+            return@launch
+          }
+
+          runCatching {
+            if (AcousticEchoCanceler.isAvailable()) {
+              echoCanceler = AcousticEchoCanceler.create(recorder.audioSessionId)?.apply { enabled = true }
+            }
+          }
+          runCatching {
+            if (NoiseSuppressor.isAvailable()) {
+              noiseSuppressor = NoiseSuppressor.create(recorder.audioSessionId)?.apply { enabled = true }
+            }
+          }
+
+          try {
+            recorder.startRecording()
+          } catch (e: Throwable) {
+            Log.w(TAG, "AudioRecord failed to start", e)
+            micEnabled = false
+            onMicStatusError("Could not start microphone capture.")
+            return@launch
+          }
+
+          while (isActive && micEnabled && !isShutDown) {
             var filled = 0
-            while (filled < chunkSamples && isActive && micEnabled) {
+            while (filled < chunkSamples && isActive && micEnabled && !isShutDown) {
               val read =
                 try {
                   recorder.read(
                     chunkBuffer,
                     filled,
                     chunkSamples - filled,
-                    AudioRecord.READ_BLOCKING,
+                    AudioRecord.READ_NON_BLOCKING,
                   )
                 } catch (e: Throwable) {
                   Log.w(TAG, "AudioRecord.read threw exception", e)
                   -1
                 }
-              if (read <= 0) {
+              if (read < 0) {
+                filled = -1
                 break
+              }
+              if (read == 0) {
+                delay(12L)
+                continue
               }
               filled += read
             }
 
-            if (!isActive || !micEnabled || filled <= 0) break
+            if (!isActive || !micEnabled || isShutDown || filled <= 0) {
+              if (filled < 0) {
+                micEnabled = false
+                onMicStatusError("Microphone stream interrupted.")
+              }
+              break
+            }
 
             val rms = ImaAdpcmCodec.normalizedRms(chunkBuffer, filled)
             val isSpeech = rms >= SPEECH_RMS_THRESHOLD
@@ -185,12 +215,9 @@ class SquadVoiceManager(
         } catch (e: Throwable) {
           Log.w(TAG, "Audio capture loop interrupted", e)
         } finally {
-          synchronized(recorderLock) {
-            if (activeRecorder === recorder) {
-              activeRecorder = null
-            }
+          withContext(NonCancellable) {
+            releaseRecorderResources(recorder, echoCanceler, noiseSuppressor)
           }
-          releaseRecorderResources(recorder)
         }
       }
     return true
@@ -230,89 +257,110 @@ class SquadVoiceManager(
     micEnabled = false
     captureJob?.cancel()
     captureJob = null
-    val recorderToRelease =
-      synchronized(recorderLock) {
-        val current = activeRecorder
-        activeRecorder = null
-        current
-      }
-    recorderToRelease?.let { releaseRecorderResources(it) }
-    updateAudioRouting()
+    if (!isShutDown) {
+      scope.launch(playbackDispatcher) { updateAudioRoutingLocked() }
+    }
   }
 
   fun onRemoteStreamsUpdated(streams: List<VoiceStream>, localUid: String) {
-    if (!soundEnabled) return
-    val activeRemoteUids = HashSet<String>(streams.size)
-    var tracksChanged = false
-
-    for (stream in streams) {
-      if (stream.speakerUid == localUid || stream.speakerUid.isBlank()) continue
-      activeRemoteUids.add(stream.speakerUid)
-
-      if (!stream.speaking || stream.audioB64.isBlank()) continue
-      if (stream.sampleRate != ImaAdpcmCodec.SAMPLE_RATE.toLong()) continue
-
-      var speakerEntry = playbackTracks[stream.speakerUid]
-      if (speakerEntry == null) {
-        val newTrack = createSpeakerAudioTrack() ?: continue
-        val candidate = SpeakerTrack(track = newTrack, lastSeq = -1L)
-        val existing = playbackTracks.putIfAbsent(stream.speakerUid, candidate)
-        if (existing != null) {
-          safeReleaseTrack(candidate)
-          speakerEntry = existing
-        } else {
-          speakerEntry = candidate
-          tracksChanged = true
-        }
+    if (isShutDown) return
+    // Snapshot stream list before crossing to single playback thread
+    val snapshot = streams.toList()
+    scope.launch(playbackDispatcher) {
+      if (isShutDown || !soundEnabled) {
+        releaseAllPlaybackTracksOnPlaybackThread()
+        updateAudioRoutingLocked()
+        return@launch
       }
 
-      // Skip already-played sequence packets (allow wrap/reset if speaker rejoined with lower seq)
-      if (stream.seq == speakerEntry.lastSeq) continue
-      speakerEntry.lastSeq = stream.seq
+      val activeRemoteUids = HashSet<String>(snapshot.size)
+      var tracksChanged = false
 
-      val b64 = stream.audioB64
-      val entry = speakerEntry
-      scope.launch(Dispatchers.Default) {
+      for (stream in snapshot) {
+        if (stream.speakerUid == localUid || stream.speakerUid.isBlank()) continue
+        activeRemoteUids.add(stream.speakerUid)
+
+        if (!stream.speaking || stream.audioB64.isBlank()) continue
+        if (stream.sampleRate != ImaAdpcmCodec.SAMPLE_RATE.toLong()) continue
+
+        var speakerEntry = playbackTracks[stream.speakerUid]
+        if (speakerEntry == null) {
+          val newTrack = createSpeakerAudioTrack() ?: continue
+          speakerEntry = SpeakerTrack(track = newTrack, lastSeq = -1L)
+          playbackTracks[stream.speakerUid] = speakerEntry
+          tracksChanged = true
+        }
+
+        // Skip duplicate sequence packets
+        if (stream.seq == speakerEntry.lastSeq) continue
+        speakerEntry.lastSeq = stream.seq
+
         try {
-          if (!soundEnabled || entry.released) return@launch
-          val compressed = Base64.decode(b64, Base64.DEFAULT)
+          val compressed = Base64.decode(stream.audioB64, Base64.DEFAULT)
           val pcm = ImaAdpcmCodec.decode(compressed)
-          if (pcm.isEmpty() || !soundEnabled || entry.released) return@launch
+          if (pcm.isEmpty()) continue
 
-          synchronized(entry.lock) {
-            if (entry.released || !soundEnabled) return@synchronized
-            val track = entry.track
-            if (track.state == AudioTrack.STATE_INITIALIZED) {
-              if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                track.play()
-              }
-              track.write(pcm, 0, pcm.size, AudioTrack.WRITE_NON_BLOCKING)
+          val track = speakerEntry.track
+          if (track.state == AudioTrack.STATE_INITIALIZED) {
+            if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+              track.play()
+            }
+            val written = track.write(pcm, 0, pcm.size, AudioTrack.WRITE_NON_BLOCKING)
+            if (written < 0) {
+              // AudioTrack died (e.g. Bluetooth / audio route disconnect): recycle so next packet rebuilds cleanly
+              Log.w(TAG, "AudioTrack write error=$written for ${stream.speakerUid}; recycling")
+              playbackTracks.remove(stream.speakerUid)
+              safeReleaseTrack(speakerEntry)
+              tracksChanged = true
             }
           }
         } catch (e: Throwable) {
           Log.w(TAG, "Failed decoding/playing voice chunk from ${stream.speakerUid}", e)
         }
       }
-    }
 
-    // Release AudioTracks for peers no longer present
-    val stale = playbackTracks.keys.filter { it !in activeRemoteUids }
-    for (uid in stale) {
-      playbackTracks.remove(uid)?.let { entry ->
-        safeReleaseTrack(entry)
-        tracksChanged = true
+      // Release AudioTracks for peers no longer present
+      val staleKeys = playbackTracks.keys.filter { it !in activeRemoteUids }
+      for (uid in staleKeys) {
+        playbackTracks.remove(uid)?.let { entry ->
+          safeReleaseTrack(entry)
+          tracksChanged = true
+        }
       }
-    }
 
-    if (tracksChanged) {
-      updateAudioRouting()
+      if (tracksChanged) {
+        updateAudioRoutingLocked()
+      }
     }
   }
 
   fun stopAll() {
-    stopCapture()
-    releaseAllPlaybackTracks()
-    resetAudioRouting()
+    micEnabled = false
+    captureJob?.cancel()
+    captureJob = null
+    if (!isShutDown) {
+      scope.launch(playbackDispatcher) {
+        withContext(NonCancellable) {
+          releaseAllPlaybackTracksOnPlaybackThread()
+          resetAudioRouting()
+        }
+      }
+    }
+  }
+
+  fun shutdown() {
+    isShutDown = true
+    micEnabled = false
+    captureJob?.cancel()
+    captureJob = null
+    runCatching {
+      playbackDispatcher.executor.execute {
+        releaseAllPlaybackTracksOnPlaybackThread()
+        resetAudioRouting()
+      }
+    }
+    runCatching { captureDispatcher.close() }
+    runCatching { playbackDispatcher.close() }
   }
 
   private fun createSpeakerAudioTrack(): AudioTrack? {
@@ -360,9 +408,12 @@ class SquadVoiceManager(
     }
   }
 
-  private fun updateAudioRouting() {
+  private fun updateAudioRoutingLocked() {
     val am = audioManager ?: return
     val needsCommunicationRouting = micEnabled || (soundEnabled && playbackTracks.isNotEmpty())
+    if (lastRoutingNeedsComm == needsCommunicationRouting) return
+    lastRoutingNeedsComm = needsCommunicationRouting
+
     try {
       if (needsCommunicationRouting) {
         am.mode = AudioManager.MODE_IN_COMMUNICATION
@@ -394,6 +445,7 @@ class SquadVoiceManager(
   }
 
   private fun resetAudioRouting() {
+    lastRoutingNeedsComm = false
     val am = audioManager ?: return
     try {
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -408,12 +460,14 @@ class SquadVoiceManager(
     }
   }
 
-  private fun releaseRecorderResources(recorder: AudioRecord) {
-    synchronized(recorderLock) {
-      runCatching { echoCanceler?.release() }
-      echoCanceler = null
-      runCatching { noiseSuppressor?.release() }
-      noiseSuppressor = null
+  private fun releaseRecorderResources(
+    recorder: AudioRecord?,
+    echoCanceler: AcousticEchoCanceler?,
+    noiseSuppressor: NoiseSuppressor?,
+  ) {
+    runCatching { echoCanceler?.release() }
+    runCatching { noiseSuppressor?.release() }
+    if (recorder != null) {
       runCatching {
         if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
           recorder.stop()
@@ -423,7 +477,8 @@ class SquadVoiceManager(
     }
   }
 
-  private fun releaseAllPlaybackTracks() {
+  private fun releaseAllPlaybackTracksOnPlaybackThread() {
+    if (playbackTracks.isEmpty()) return
     val snapshot = playbackTracks.values.toList()
     playbackTracks.clear()
     for (entry in snapshot) {
@@ -432,22 +487,19 @@ class SquadVoiceManager(
   }
 
   private fun safeReleaseTrack(entry: SpeakerTrack) {
-    entry.released = true
-    synchronized(entry.lock) {
-      runCatching {
-        if (entry.track.playState == AudioTrack.PLAYSTATE_PLAYING) {
-          entry.track.stop()
-        }
+    runCatching {
+      if (entry.track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+        entry.track.stop()
       }
-      runCatching { entry.track.release() }
     }
+    runCatching { entry.track.release() }
   }
 
   companion object {
     private const val TAG = "SquadVoiceManager"
     // 240 ms per packet @ 8000 Hz = 1920 samples (~964 bytes compressed)
     private const val CHUNK_SAMPLES = 1920
-    private const val SPEECH_RMS_THRESHOLD = 0.0045f
+    private const val SPEECH_RMS_THRESHOLD = 0.010f
     private const val TRAILING_HANGOVER_CHUNKS = 3
   }
 }

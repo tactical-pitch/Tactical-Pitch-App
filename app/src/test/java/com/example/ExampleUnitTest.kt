@@ -8,10 +8,12 @@ import com.example.model.LineoutSize
 import com.example.model.RoomPlayer
 import com.example.model.SessionTeamMode
 import com.example.model.TacticalArrow
+import com.example.model.TacticalStroke
 import kotlin.math.abs
 import kotlin.math.sin
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -253,5 +255,35 @@ class ExampleUnitTest {
     assertEquals(0, ImaAdpcmCodec.decode(ByteArray(0)).size)
     assertEquals(0, ImaAdpcmCodec.decode(ByteArray(4)).size)
     assertEquals(0f, ImaAdpcmCodec.normalizedRms(ShortArray(4), -1), 0.0001f)
+  }
+
+  @Test
+  fun freehandStrokes_sanitizePointsColorAndMinimumLength() {
+    val singlePoint =
+      TacticalStroke(
+        id = "S1",
+        pointsX = listOf(0.5),
+        pointsY = listOf(0.5),
+        colorKey = "yellow",
+      )
+    assertNull(FormationPresets.sanitizeStroke(singlePoint))
+
+    val dirty =
+      TacticalStroke(
+        id = "",
+        pointsX = List(80) { i -> if (i == 0) Double.NaN else -0.2 + i * 0.02 },
+        pointsY = List(80) { i -> if (i == 1) Double.POSITIVE_INFINITY else 1.2 - i * 0.02 },
+        colorKey = "neon_green",
+      )
+    val clean = FormationPresets.sanitizeStroke(dirty)
+    assertTrue(clean != null)
+    clean!!
+    assertEquals("yellow", clean.colorKey)
+    assertEquals(FormationPresets.MAX_POINTS_PER_STROKE, clean.pointsX.size)
+    assertEquals(FormationPresets.MAX_POINTS_PER_STROKE, clean.pointsY.size)
+    assertEquals(0.5, clean.pointsX[0], 0.0001)
+    assertEquals(0.5, clean.pointsY[1], 0.0001)
+    assertTrue(clean.pointsX.all { it in 0.04..0.96 })
+    assertTrue(clean.pointsY.all { it in 0.04..0.96 })
   }
 }
